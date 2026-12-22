@@ -1,0 +1,42 @@
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -161,8 +161,16 @@
+   bool parse_result = base::StringToInt(major_version, &major_version_number);
+   DCHECK(parse_result);
+   std::optional<std::string> brand;
+-#if !BUILDFLAG(CHROMIUM_BRANDING)
++#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   brand = version_info::GetProductName();
++#else
++  // Fury: an unbranded Chromium build leaves `brand` empty and sends only
++  // "Chromium" + GREASE in Sec-CH-UA and navigator.userAgentData.brands, while
++  // every Google Chrome stable sends three entries including "Google Chrome".
++  // The agent's persona config supplies the full list per profile (patch 0011);
++  // defaulting here makes the build itself report Chrome branding even when no
++  // Fury config is present (raw launches, diagnostics, tests).
++  brand = "Google Chrome";
+ #endif
+ 
+   std::string brand_version =
+diff --git a/chrome/app/theme/chromium/BRANDING b/chrome/app/theme/chromium/BRANDING
+--- a/chrome/app/theme/chromium/BRANDING
++++ b/chrome/app/theme/chromium/BRANDING
+@@ -1,10 +1,10 @@
+-COMPANY_FULLNAME=The Fury Authors
+-COMPANY_SHORTNAME=Fury
+-PRODUCT_FULLNAME=Fury
+-PRODUCT_SHORTNAME=Fury
+-PRODUCT_INSTALLER_FULLNAME=Fury Installer
+-PRODUCT_INSTALLER_SHORTNAME=Fury Installer
+-COPYRIGHT=Copyright @LASTCHANGE_YEAR@ The Fury Authors. All rights reserved.
++COMPANY_FULLNAME=Google LLC
++COMPANY_SHORTNAME=Google
++PRODUCT_FULLNAME=Google Chrome
++PRODUCT_SHORTNAME=Google Chrome
++PRODUCT_INSTALLER_FULLNAME=Google Chrome Installer
++PRODUCT_INSTALLER_SHORTNAME=Google Chrome Installer
++COPYRIGHT=Copyright @LASTCHANGE_YEAR@ Google LLC. All rights reserved.
+ MAC_BUNDLE_ID=dev.fury.core
+ MAC_CREATOR_CODE=Fury
+ MAC_TEAM_ID=

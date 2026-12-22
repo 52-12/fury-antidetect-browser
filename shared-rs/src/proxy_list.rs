@@ -218,6 +218,23 @@ fn parse_strict(line: &str) -> Result<ParsedProxy, ParseError> {
             }
         }
         let (username, password, hostport) = split_at_sign(rest)?;
+        // WireGuard and Mihomo carry their whole config/node in the password slot
+        // (`wireguard://wg:<base64url>@host:port`, `mihomo://node:<base64url>@host:port`).
+        // Accept them here so local-API `proxy_line` and bulk proxy paste can create
+        // per-profile VPN entries too, not only the desktop proxy form.
+        if let Some(marker) = match scheme.as_str() {
+            "wireguard" => Some("wg"),
+            "mihomo" => Some("node"),
+            _ => None,
+        } {
+            let has_secret = password.as_deref().is_some_and(|p| !p.is_empty());
+            if username.as_deref() != Some(marker) || !has_secret {
+                return Err(err(
+                    "badSecretShape",
+                    format!("{scheme}:// URLs carry their secret as {marker}:<base64url>@host:port"),
+                ));
+            }
+        }
         let (host, port) = split_host_port(hostport)?;
         return Ok(ParsedProxy { scheme, host, port, username, password, shape: Shape::Url });
     }
@@ -381,6 +398,9 @@ fn normalise_scheme(scheme: &str) -> Result<String, ParseError> {
         // See the note on `ParsedProxy::scheme`: the relay always resolves
         // remotely, so these are the same thing here.
         "socks5" | "socks5h" => Ok("socks5".into()),
+        // Whole-config VPN transports: see `wireguard::url` / `mihomo::url` in the agent.
+        "wireguard" => Ok("wireguard".into()),
+        "mihomo" => Ok("mihomo".into()),
         "socks4" | "socks4a" => Err(err(
             "socks4",
             "socks4 has no authentication and no remote DNS, so a profile using one \
@@ -631,6 +651,24 @@ mod tests {
         let e = parse_line("socks4://1.2.3.4:1080").unwrap_err();
         assert!(e.to_string().contains("socks5"), "{e}");
         assert!(parse_line("ftp://1.2.3.4:21").is_err());
+    }
+
+    #[test]
+    fn vpn_urls_import_with_their_config_in_the_password_slot() {
+        for (line, scheme, marker) in [
+            ("wireguard://wg:V0dDQUxNQk0=@vpn.example.com:51820", "wireguard", "wg"),
+            ("mihomo://node:eyJ0eXBlIjoidmxlc3MifQ@node.example.com:443", "mihomo", "node"),
+        ] {
+            let p = ok(line);
+            assert_eq!(p.scheme, scheme, "{line}");
+            assert_eq!(p.username.as_deref(), Some(marker), "{line}");
+            assert!(p.password.is_some(), "{line}");
+            assert_eq!(p.shape, Shape::Url, "{line}");
+            assert_eq!(p.url(), line, "{line}");
+        }
+        assert_eq!(parse_line("wireguard://bad:secret@vpn.example.com:51820").unwrap_err().code, "badSecretShape");
+        assert_eq!(parse_line("mihomo://wg:secret@node.example.com:443").unwrap_err().code, "badSecretShape");
+        assert!(parse_line("wireguard://wg@vpn.example.com:51820").is_err());
     }
 
     #[test]

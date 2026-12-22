@@ -11,10 +11,9 @@ import { useWhenStyle, when, whenStyles } from "../when";
 import { Select } from "./Select";
 import { DEFAULT_SERVER } from "../defaults";
 import { Icon, type IconName } from "./Icon";
-import { PartnerCard } from "./Partner";
 import { USDT_TRC20 } from "../donate";
 
-const TABS = ["general", "team", "data", "about", "products", "partners"] as const;
+const TABS = ["general", "team", "data", "about", "products"] as const;
 type Tab = (typeof TABS)[number];
 
 /** Everything that is a preference rather than a property of a profile.
@@ -326,13 +325,6 @@ export function Settings({
 
           {tab === "about" && <About shell={shell} support={initialTab === "about"} />}
           {tab === "products" && <Products />}
-          {tab === "partners" && (
-            <div className="settingsGroup">
-              <h2>{t("set.tab.partners")}</h2>
-              <p>{t("partner.intro")}</p>
-              <PartnerCard />
-            </div>
-          )}
         </div>
 
         <div className="modalFoot">

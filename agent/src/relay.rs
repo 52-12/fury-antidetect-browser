@@ -331,6 +331,14 @@ impl Relay {
     }
 
     async fn handle_client(&self, mut client: TcpStream) -> Result<(), RelayError> {
+        // The browser speaks HTTP to this port. SOCKS5 starts with version
+        // byte 0x05, which no HTTP method does, so the same loopback port can
+        // also serve SOCKS5 clients — CONNECT and UDP ASSOCIATE — through this
+        // profile's upstream without a second listener or config.
+        let mut first = [0u8; 1];
+        if client.peek(&mut first).await? == 1 && first[0] == 0x05 {
+            return self.handle_socks5(client).await;
+        }
         let (head, leftover) = read_request_head(&mut client).await?;
         let (method, target) = parse_request_line(&head).ok_or(RelayError::BadRequest)?;
 
@@ -595,6 +603,548 @@ impl Relay {
                         reason: e.to_string(),
                     })?;
                 Ok(Conn::Tunnel(stream))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 server (RFC 1928) and UDP ASSOCIATE (RFC 1928 §7)
+// ---------------------------------------------------------------------------
+//
+// The relay's browser-facing protocol is HTTP proxy, which carries TCP only.
+// The same loopback port also answers SOCKS5 (see `handle_client`'s version
+// byte check), which is where UDP lives: RFC 1928 has no UDP through HTTP
+// CONNECT, and Chromium's release builds do not send QUIC through an HTTP
+// proxy either. A SOCKS5 UDP ASSOCIATE client gets one loopback UDP port per
+// association, and every datagram it sends is carried to its destination
+// through the profile's own upstream — inside the WireGuard tunnel, through
+// the SOCKS5/Mihomo node's UDP relay, or directly only for a no-proxy profile.
+// Nothing falls back to this machine's own address when the upstream cannot
+// carry UDP: the association is refused instead.
+
+/// Writes a SOCKS5 reply: VER, REP, RSV, ATYP, BND.ADDR, BND.PORT.
+async fn write_socks5_reply(
+    client: &mut TcpStream,
+    rep: u8,
+    bound: Option<std::net::SocketAddr>,
+) -> io::Result<()> {
+    let mut out = vec![0x05, rep, 0x00];
+    match bound {
+        Some(std::net::SocketAddr::V4(a)) => {
+            out.push(0x01);
+            out.extend_from_slice(&a.ip().octets());
+            out.extend_from_slice(&a.port().to_be_bytes());
+        }
+        Some(std::net::SocketAddr::V6(a)) => {
+            out.push(0x04);
+            out.extend_from_slice(&a.ip().octets());
+            out.extend_from_slice(&a.port().to_be_bytes());
+        }
+        None => {
+            out.push(0x01);
+            out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        }
+    }
+    client.write_all(&out).await
+}
+
+/// ATYP, address and port from a SOCKS5 request or reply on a stream.
+async fn read_socks5_addr<S: tokio::io::AsyncRead + Unpin>(
+    s: &mut S,
+    atyp: u8,
+) -> io::Result<(String, u16)> {
+    match atyp {
+        0x01 => {
+            let mut b = [0u8; 6];
+            s.read_exact(&mut b).await?;
+            Ok((
+                std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string(),
+                u16::from_be_bytes([b[4], b[5]]),
+            ))
+        }
+        0x04 => {
+            let mut b = [0u8; 18];
+            s.read_exact(&mut b).await?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&b[..16]);
+            Ok((
+                std::net::Ipv6Addr::from(octets).to_string(),
+                u16::from_be_bytes([b[16], b[17]]),
+            ))
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            s.read_exact(&mut len).await?;
+            let mut b = vec![0u8; len[0] as usize + 2];
+            s.read_exact(&mut b).await?;
+            let n = len[0] as usize;
+            Ok((
+                String::from_utf8_lossy(&b[..n]).into_owned(),
+                u16::from_be_bytes([b[n], b[n + 1]]),
+            ))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported SOCKS5 address type",
+        )),
+    }
+}
+
+/// RSV(2) FRAG(1) ATYP ADDR PORT DATA. `None` when fragmented or malformed;
+/// RFC 1928 says a datagram that cannot be parsed is dropped.
+fn parse_socks5_udp(buf: &[u8]) -> Option<(String, u16, &[u8])> {
+    if buf.len() < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+        return None;
+    }
+    let (host, port, used) = match buf[3] {
+        0x01 => {
+            if buf.len() < 10 {
+                return None;
+            }
+            (
+                std::net::Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]).to_string(),
+                u16::from_be_bytes([buf[8], buf[9]]),
+                10,
+            )
+        }
+        0x04 => {
+            if buf.len() < 22 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[4..20]);
+            (
+                std::net::Ipv6Addr::from(octets).to_string(),
+                u16::from_be_bytes([buf[20], buf[21]]),
+                22,
+            )
+        }
+        0x03 => {
+            let len = buf[4] as usize;
+            if buf.len() < 5 + len + 2 {
+                return None;
+            }
+            (
+                String::from_utf8_lossy(&buf[5..5 + len]).into_owned(),
+                u16::from_be_bytes([buf[5 + len], buf[6 + len]]),
+                7 + len,
+            )
+        }
+        _ => return None,
+    };
+    Some((host, port, &buf[used..]))
+}
+
+/// Why a SOCKS5 CONNECT failed, in the reply code a client understands.
+fn socks5_error_code(e: &RelayError) -> u8 {
+    match e {
+        RelayError::UpstreamUnreachable(_) => 0x04,
+        RelayError::ConnectRejected { .. } => 0x02,
+        RelayError::WrongProtocol { .. } => 0x01,
+        _ => 0x01,
+    }
+}
+
+/// The UDP side of one upstream.
+enum UdpUpstream {
+    /// Through the profile's WireGuard tunnel, via one smoltcp UDP socket.
+    WireGuard {
+        stack: std::sync::Arc<crate::wg_stack::Shared>,
+        socket: crate::wg_stack::UdpSocket,
+    },
+    /// Through an upstream SOCKS5 server's UDP ASSOCIATE relay. The control
+    /// TCP connection has to stay open for as long as the association lives.
+    Socks5 {
+        _control: TcpStream,
+        socket: tokio::net::UdpSocket,
+        label: String,
+    },
+    /// No proxy: this machine's UDP socket (only when the profile allows it).
+    Direct {
+        socket: tokio::net::UdpSocket,
+        allow_local: bool,
+    },
+}
+
+impl UdpUpstream {
+    async fn send_to(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<(), String> {
+        if payload.len() > 65507 {
+            return Err("a UDP datagram cannot exceed 65507 bytes".into());
+        }
+        match self {
+            UdpUpstream::WireGuard { stack, socket } => {
+                let ip: std::net::IpAddr = match host.parse() {
+                    Ok(ip) => ip,
+                    // Inside the tunnel, through the peer's resolvers.
+                    Err(_) => stack.resolve(host).await.map_err(|e| e.to_string())?,
+                };
+                socket
+                    .send_to(std::net::SocketAddr::new(ip, port), payload)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            UdpUpstream::Socks5 { socket, .. } => {
+                let mut out = Vec::with_capacity(payload.len() + 22 + host.len());
+                out.extend_from_slice(&[0, 0, 0]); // RSV RSV FRAG
+                if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+                    out.push(0x01);
+                    out.extend_from_slice(&v4.octets());
+                } else if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+                    out.push(0x04);
+                    out.extend_from_slice(&v6.octets());
+                } else {
+                    let hb = host.as_bytes();
+                    if hb.is_empty() || hb.len() > 255 {
+                        return Err("a SOCKS5 UDP destination name must be 1-255 bytes".into());
+                    }
+                    out.push(0x03);
+                    out.push(hb.len() as u8);
+                    out.extend_from_slice(hb);
+                }
+                out.extend_from_slice(&port.to_be_bytes());
+                out.extend_from_slice(payload);
+                socket.send(&out).await.map(|_| ()).map_err(|e| e.to_string())
+            }
+            UdpUpstream::Direct { socket, allow_local } => {
+                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+                    .await
+                    .map_err(|e| format!("resolving {host}: {e}"))?
+                    .collect();
+                let Some(first) = addrs.first() else {
+                    return Err(format!("{host} resolved to no address"));
+                };
+                if !*allow_local {
+                    if let Some(bad) = addrs.iter().find(|a| is_local_ip(a.ip())) {
+                        return Err(format!(
+                            "{host} resolves to {}, an address on this machine or its network",
+                            bad.ip()
+                        ));
+                    }
+                }
+                socket
+                    .send_to(payload, *first)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// The next datagram from the far side: sender address, port, payload.
+    async fn recv_from(&mut self) -> Result<(std::net::IpAddr, u16, Vec<u8>), String> {
+        match self {
+            UdpUpstream::WireGuard { socket, .. } => {
+                let (from, data) = socket.recv_from().await.map_err(|e| e.to_string())?;
+                Ok((from.ip(), from.port(), data))
+            }
+            UdpUpstream::Socks5 { socket, .. } => {
+                let mut buf = vec![0u8; 65536];
+                let n = socket.recv(&mut buf).await.map_err(|e| e.to_string())?;
+                let (host, port, data) = parse_socks5_udp(&buf[..n])
+                    .ok_or_else(|| "malformed SOCKS5 UDP reply from the upstream proxy".to_string())?;
+                let ip: std::net::IpAddr = host
+                    .parse()
+                    .map_err(|_| format!("upstream SOCKS5 UDP reply carried the name {host}, not an address"))?;
+                Ok((ip, port, data.to_vec()))
+            }
+            UdpUpstream::Direct { socket, .. } => {
+                let mut buf = vec![0u8; 65536];
+                let (n, from) = socket.recv_from(&mut buf).await.map_err(|e| e.to_string())?;
+                buf.truncate(n);
+                Ok((from.ip(), from.port(), buf))
+            }
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            UdpUpstream::WireGuard { .. } => "wireguard",
+            UdpUpstream::Socks5 { label, .. } => label,
+            UdpUpstream::Direct { .. } => "no proxy",
+        }
+    }
+}
+
+/// Performs a SOCKS5 UDP ASSOCIATE against an upstream proxy and returns the
+/// datagram path through it. The control connection is kept in the result.
+async fn open_socks5_udp(
+    proxy_host: &str,
+    proxy_port: u16,
+    auth: Option<Credentials>,
+    tunnel: std::time::Duration,
+) -> Result<UdpUpstream, String> {
+    let mut control = connect_upstream(proxy_host, proxy_port).await.map_err(|e| e.to_string())?;
+    handshake("SOCKS5", socks5_greet(&mut control, auth.as_ref()))
+        .await
+        .map_err(|e| e.to_string())?;
+    // UDP ASSOCIATE with 0.0.0.0:0: the client address is not known to the
+    // proxy in advance; it accepts datagrams from us while this TCP lives.
+    let request = [0x05u8, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    control.write_all(&request).await.map_err(|e| e.to_string())?;
+    let mut head = [0u8; 4];
+    tokio::time::timeout(tunnel, control.read_exact(&mut head))
+        .await
+        .map_err(|_| format!("no SOCKS5 UDP ASSOCIATE answer within {} s", tunnel.as_secs()))?
+        .map_err(|e| e.to_string())?;
+    if head[0] != 0x05 {
+        return Err("the upstream did not answer UDP ASSOCIATE as SOCKS5".into());
+    }
+    if head[1] != 0x00 {
+        return Err(format!("upstream refused UDP ASSOCIATE: {}", socks5_reply_reason(head[1])));
+    }
+    let (bnd_host, bnd_port) = tokio::time::timeout(tunnel, read_socks5_addr(&mut control, head[3]))
+        .await
+        .map_err(|_| "timed out reading the upstream's UDP relay address".to_string())?
+        .map_err(|e| e.to_string())?;
+    // 0.0.0.0 / :: from the proxy means "the address you already reached me
+    // at"; a concrete address is used as given.
+    let relay_addr = match bnd_host.parse::<std::net::IpAddr>() {
+        Ok(ip) if !ip.is_unspecified() => std::net::SocketAddr::new(ip, bnd_port),
+        _ => {
+            let proxy_ip = tokio::net::lookup_host((proxy_host, proxy_port))
+                .await
+                .map_err(|e| format!("resolving {proxy_host}: {e}"))?
+                .next()
+                .map(|a| a.ip())
+                .ok_or_else(|| format!("{proxy_host} resolved to no address"))?;
+            std::net::SocketAddr::new(proxy_ip, bnd_port)
+        }
+    };
+    let socket = if relay_addr.is_ipv6() {
+        tokio::net::UdpSocket::bind("[::]:0").await
+    } else {
+        tokio::net::UdpSocket::bind("0.0.0.0:0").await
+    }
+    .map_err(|e| format!("binding a UDP socket for the upstream relay: {e}"))?;
+    socket.connect(relay_addr).await.map_err(|e| e.to_string())?;
+    Ok(UdpUpstream::Socks5 {
+        _control: control,
+        socket,
+        label: relay_addr.to_string(),
+    })
+}
+
+/// One UDP association's datagram pump: client SOCKS5 datagrams in, upstream
+/// datagrams out, replies wrapped back to the client. Ends when the
+/// association's control connection closes and the task is aborted.
+async fn run_udp_association(
+    client: std::sync::Arc<tokio::net::UdpSocket>,
+    mut upstream: UdpUpstream,
+    expected_ip: std::net::IpAddr,
+    expected_port: Option<u16>,
+    blocked: std::sync::Arc<crate::blocklist::Blocklist>,
+    allow_local: bool,
+) {
+    tracing::debug!(upstream = upstream.label(), "UDP association open");
+    let mut cbuf = vec![0u8; 65536];
+    let mut client_addr: Option<std::net::SocketAddr> = None;
+    loop {
+        tokio::select! {
+            got = client.recv_from(&mut cbuf) => {
+                let Ok((n, from)) = got else { break };
+                // Only the host that opened the TCP control connection may
+                // drive this association, and only from the port it named
+                // when it named one.
+                if from.ip() != expected_ip {
+                    continue;
+                }
+                if expected_port.is_some_and(|p| from.port() != p) {
+                    continue;
+                }
+                let Some((host, port, payload)) = parse_socks5_udp(&cbuf[..n]) else {
+                    continue;
+                };
+                if host.is_empty() || port == 0 {
+                    continue;
+                }
+                if blocked.blocks(&host) {
+                    tracing::debug!(target = %host, "blocked UDP destination; dropped");
+                    continue;
+                }
+                if !allow_local && is_local_target(&host) && !blocked.reached_locally(&host) {
+                    tracing::debug!(target = %host, "local UDP destination refused");
+                    continue;
+                }
+                client_addr = Some(from);
+                if let Err(e) = upstream.send_to(&host, port, payload).await {
+                    tracing::debug!(target = %host, error = %e, "UDP datagram not sent");
+                }
+            }
+            got = upstream.recv_from() => {
+                let (ip, port, payload) = match got {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "UDP upstream ended");
+                        break;
+                    }
+                };
+                let Some(to) = client_addr else { continue };
+                let mut out = Vec::with_capacity(payload.len() + 22);
+                out.extend_from_slice(&[0, 0, 0]); // RSV RSV FRAG
+                match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        out.push(0x01);
+                        out.extend_from_slice(&v4.octets());
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        out.push(0x04);
+                        out.extend_from_slice(&v6.octets());
+                    }
+                }
+                out.extend_from_slice(&port.to_be_bytes());
+                out.extend_from_slice(&payload);
+                let _ = client.send_to(&out, to).await;
+            }
+        }
+    }
+}
+
+impl Relay {
+    /// Handles a SOCKS5 client on the relay's loopback port: CONNECT and UDP
+    /// ASSOCIATE, no authentication (the listener is loopback-only, like the
+    /// HTTP proxy side).
+    async fn handle_socks5(&self, mut client: TcpStream) -> Result<(), RelayError> {
+        let mut greeting = [0u8; 2];
+        client.read_exact(&mut greeting).await?;
+        if greeting[0] != 0x05 {
+            return Err(RelayError::BadRequest);
+        }
+        let mut methods = vec![0u8; greeting[1] as usize];
+        client.read_exact(&mut methods).await?;
+        // No-auth only: reaching this port already means being on this
+        // machine's loopback, and a password here would guard nothing. If the
+        // client did not offer no-auth, RFC 1928 says to answer 0xFF and close.
+        if !methods.contains(&0x00) {
+            client.write_all(&[0x05, 0xFF]).await?;
+            return Ok(());
+        }
+        client.write_all(&[0x05, 0x00]).await?;
+
+        let mut req = [0u8; 4];
+        client.read_exact(&mut req).await?;
+        if req[0] != 0x05 {
+            return Err(RelayError::BadRequest);
+        }
+        let (host, port) = read_socks5_addr(&mut client, req[3]).await?;
+        match req[1] {
+            0x01 => {
+                // CONNECT: the same checks and the same upstream as the HTTP
+                // proxy side — the kill-switch is shared, not re-implemented.
+                if self.blocked.blocks(&host) {
+                    write_socks5_reply(&mut client, 0x02, None).await?;
+                    return Ok(());
+                }
+                if !self.allow_local && is_local_target(&host) && !self.blocked.reached_locally(&host) {
+                    write_socks5_reply(&mut client, 0x02, None).await?;
+                    return Ok(());
+                }
+                match self.dial(&host, port).await {
+                    Ok(mut upstream) => {
+                        write_socks5_reply(&mut client, 0x00, None).await?;
+                        tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(target = %host, error = %e, "SOCKS5 CONNECT failed — refusing, not falling back");
+                        write_socks5_reply(&mut client, socks5_error_code(&e), None).await?;
+                    }
+                }
+            }
+            0x03 => {
+                self.handle_udp_associate(client, host, port).await?;
+            }
+            _ => {
+                write_socks5_reply(&mut client, 0x07, None).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_udp_associate(
+        &self,
+        mut client: TcpStream,
+        declared_host: String,
+        declared_port: u16,
+    ) -> Result<(), RelayError> {
+        let upstream = match self.udp_upstream().await {
+            Ok(u) => u,
+            Err(reason) => {
+                tracing::warn!(%reason, "UDP ASSOCIATE refused");
+                write_socks5_reply(&mut client, 0x07, None).await?;
+                return Ok(());
+            }
+        };
+        let bind: std::net::SocketAddr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let socket = match tokio::net::UdpSocket::bind(bind).await {
+            Ok(s) => std::sync::Arc::new(s),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not bind the UDP association socket");
+                write_socks5_reply(&mut client, 0x01, None).await?;
+                return Ok(());
+            }
+        };
+        let bound_port = socket.local_addr()?.port();
+        let bound = std::net::SocketAddr::from(([127, 0, 0, 1], bound_port));
+        write_socks5_reply(&mut client, 0x00, Some(bound)).await?;
+
+        // The client must come from the host that opened the control
+        // connection, and from the port it declared if it declared one.
+        let control_ip = client
+            .peer_addr()
+            .map(|a| a.ip())
+            .unwrap_or_else(|_| std::net::IpAddr::from([127, 0, 0, 1]));
+        let expected_ip = declared_host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .filter(|ip| !ip.is_unspecified())
+            .unwrap_or(control_ip);
+        let expected_port = (declared_port != 0).then_some(declared_port);
+
+        let task = tokio::spawn(run_udp_association(
+            socket,
+            upstream,
+            expected_ip,
+            expected_port,
+            self.blocked.clone(),
+            self.allow_local,
+        ));
+        // RFC 1928: the association lives exactly as long as this TCP
+        // connection. Anything the client sends on it is ignored; EOF or a
+        // reset ends the UDP relay.
+        let mut sink = [0u8; 64];
+        loop {
+            match client.read(&mut sink).await {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        task.abort();
+        Ok(())
+    }
+
+    async fn udp_upstream(&self) -> Result<UdpUpstream, String> {
+        match &self.upstream {
+            Upstream::WireGuard(shared, _) => {
+                let socket = shared.udp().await.map_err(|e| e.to_string())?;
+                Ok(UdpUpstream::WireGuard { stack: shared.clone(), socket })
+            }
+            Upstream::Socks5 { host, port, auth } => {
+                open_socks5_udp(host, *port, auth.clone(), self.tunnel_timeout).await
+            }
+            Upstream::Mihomo(shared) => {
+                let socks = shared.socks().await.map_err(|e| format!("{e:#}"))?;
+                let auth = Credentials { username: socks.username, password: socks.password };
+                open_socks5_udp("127.0.0.1", socks.port, Some(auth), self.tunnel_timeout).await
+            }
+            Upstream::Direct => {
+                let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+                    .await
+                    .map_err(|e| format!("binding a local UDP socket: {e}"))?;
+                Ok(UdpUpstream::Direct { socket, allow_local: self.allow_local })
+            }
+            Upstream::Http { .. } => {
+                Err("an HTTP proxy carries only TCP; UDP needs a WireGuard, SOCKS5 or Mihomo upstream".into())
             }
         }
     }
@@ -2632,6 +3182,187 @@ mod tests {
         let answer = ask("Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n").await;
         assert!(answer.starts_with("HTTP/1.1 502"), "{answer:?}");
         assert_eq!(seen.lock().unwrap().len(), 1, "a page's request reached the app");
+        task.abort();
+    }
+
+    /// SOCKS5 UDP ASSOCIATE on the relay's own port, carried through the
+    /// upstream: a datagram to a UDP echo server comes back wrapped in the
+    /// SOCKS5 reply header with the echo server's address. Closing the TCP
+    /// control connection ends the association.
+    #[tokio::test]
+    async fn socks5_udp_associate_carries_datagrams_through_the_upstream() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = echo.recv_from(&mut buf).await else { break };
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+
+        // reaching_local only because the destination is a loopback echo
+        // server; a profile relay (allow_local = false) refuses that.
+        let relay = Relay::new(Upstream::Direct).reaching_local();
+        let (rport, task) = relay.serve(0).await.unwrap();
+
+        let mut ctl = tokio::net::TcpStream::connect(("127.0.0.1", rport)).await.unwrap();
+        ctl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        ctl.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [0x05, 0x00]);
+        ctl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut head = [0u8; 10];
+        ctl.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head[..4], &[0x05, 0x00, 0x00, 0x01], "{head:?}");
+        let relay_udp = std::net::SocketAddr::from((
+            std::net::Ipv4Addr::new(head[4], head[5], head[6], head[7]),
+            u16::from_be_bytes([head[8], head[9]]),
+        ));
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagram = vec![0u8, 0, 0, 0x01];
+        datagram.extend_from_slice(&[127, 0, 0, 1]);
+        datagram.extend_from_slice(&echo_addr.port().to_be_bytes());
+        datagram.extend_from_slice(b"ping-through-socks5-udp");
+        client.send_to(&datagram, relay_udp).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (n, from) = tokio::time::timeout(std::time::Duration::from_secs(5), client.recv_from(&mut buf))
+            .await
+            .expect("no UDP reply through the relay")
+            .unwrap();
+        assert_eq!(from, relay_udp);
+        let (host, port, payload) = parse_socks5_udp(&buf[..n]).expect("reply carries a SOCKS5 UDP header");
+        assert_eq!(host, echo_addr.ip().to_string());
+        assert_eq!(port, echo_addr.port());
+        assert_eq!(payload, b"ping-through-socks5-udp");
+
+        drop(ctl);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let _ = client.send_to(&datagram, relay_udp).await;
+        let after_close = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            client.recv_from(&mut buf),
+        )
+        .await;
+        match after_close {
+            // Timed out: nothing is listening there any more.
+            Err(_) => {}
+            // Windows reports the closed port as an ICMP-driven reset on the
+            // receiving socket; either way, no datagram came back.
+            Ok(Err(_)) => {}
+            Ok(Ok((n, _))) => panic!(
+                "the association must end with its control connection, but {} bytes came back",
+                n
+            ),
+        }
+
+        echo_task.abort();
+        task.abort();
+    }
+
+    /// An HTTP proxy upstream carries TCP only. UDP ASSOCIATE must be refused
+    /// up front and never quietly fall back to this machine's own address.
+    #[tokio::test]
+    async fn udp_associate_is_refused_on_an_http_proxy_upstream() {
+        let relay = Relay::new(Upstream::Http {
+            host: "127.0.0.1".into(),
+            port: 9,
+            auth: None,
+            tls: false,
+        });
+        let (rport, task) = relay.serve(0).await.unwrap();
+        let mut ctl = tokio::net::TcpStream::connect(("127.0.0.1", rport)).await.unwrap();
+        ctl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        ctl.read_exact(&mut greeting).await.unwrap();
+        ctl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut rep = [0u8; 10];
+        ctl.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[0], 0x05);
+        assert_eq!(rep[1], 0x07, "command not supported — UDP is not silently leaked");
+        task.abort();
+    }
+
+    /// A SOCKS5 upstream that supports UDP ASSOCIATE: the relay asks it for a
+    /// UDP relay with CMD 0x03, wraps every client datagram in a SOCKS5 UDP
+    /// header, and unwraps the answer back to the client.
+    #[tokio::test]
+    async fn socks5_udp_upstream_associate_is_used_for_datagrams() {
+        let upstream_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_udp_port = upstream_udp.local_addr().unwrap().port();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = upstream_udp.recv_from(&mut buf).await else { break };
+                let Some((host, port, payload)) = parse_socks5_udp(&buf[..n]) else { continue };
+                assert_eq!(host, "1.1.1.1");
+                assert_eq!(port, 53);
+                let mut reply = vec![0u8, 0, 0, 0x01, 1, 1, 1, 1, 0, 53];
+                reply.extend_from_slice(b"pong:");
+                reply.extend_from_slice(payload);
+                let _ = upstream_udp.send_to(&reply, from).await;
+            }
+        });
+
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_tcp_port = control.local_addr().unwrap().port();
+        let ctl_task = tokio::spawn(async move {
+            let (mut s, _) = control.accept().await.unwrap();
+            let mut g = [0u8; 2];
+            s.read_exact(&mut g).await.unwrap();
+            let mut methods = vec![0u8; g[1] as usize];
+            s.read_exact(&mut methods).await.unwrap();
+            s.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[0x05, 0x03, 0x00, 0x01], "UDP ASSOCIATE request");
+            let mut rep = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+            rep.extend_from_slice(&upstream_udp_port.to_be_bytes());
+            s.write_all(&rep).await.unwrap();
+            let mut sink = [0u8; 16];
+            while let Ok(n) = s.read(&mut sink).await {
+                if n == 0 { break; }
+            }
+        });
+
+        let relay = Relay::new(Upstream::Socks5 {
+            host: "127.0.0.1".into(),
+            port: upstream_tcp_port,
+            auth: None,
+        });
+        let (rport, task) = relay.serve(0).await.unwrap();
+
+        let mut ctl = tokio::net::TcpStream::connect(("127.0.0.1", rport)).await.unwrap();
+        ctl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut gr = [0u8; 2];
+        ctl.read_exact(&mut gr).await.unwrap();
+        ctl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut head = [0u8; 10];
+        ctl.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head[..4], &[0x05, 0x00, 0x00, 0x01], "{head:?}");
+        let relay_udp = std::net::SocketAddr::from((
+            std::net::Ipv4Addr::new(head[4], head[5], head[6], head[7]),
+            u16::from_be_bytes([head[8], head[9]]),
+        ));
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagram = vec![0u8, 0, 0, 0x01, 1, 1, 1, 1, 0, 53];
+        datagram.extend_from_slice(b"ping");
+        client.send_to(&datagram, relay_udp).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(std::time::Duration::from_secs(5), client.recv_from(&mut buf))
+            .await
+            .expect("no UDP reply through the SOCKS5 upstream")
+            .unwrap();
+        let (host, port, payload) = parse_socks5_udp(&buf[..n]).unwrap();
+        assert_eq!((host.as_str(), port), ("1.1.1.1", 53));
+        assert_eq!(payload, b"pong:ping");
+
+        drop(ctl);
+        ctl_task.abort();
+        udp_task.abort();
         task.abort();
     }
 }

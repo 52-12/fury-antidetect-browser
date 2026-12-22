@@ -575,7 +575,7 @@ async fn create(agent: &Arc<crate::ipc::Agent>, p: &serde_json::Value) -> anyhow
         "fp_seed": 0, "proxy": null, "proxy_id": proxy_id,
         "timezone": timezone, "languages": languages, "overrides": {},
         "start_urls": strings("start_urls").unwrap_or_default(),
-        "allow_no_proxy": false, "last_opened_at": null,
+        "allow_no_proxy": p.get("allow_no_proxy").and_then(Value::as_bool).unwrap_or(false), "last_opened_at": null,
     });
     // A named machine has to exist (a typo would make profiles that never
     // open), and one of another OS than this computer's is allowed but said:
