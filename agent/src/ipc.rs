@@ -1558,6 +1558,22 @@ impl Agent {
                     .trim()
                     .to_string();
 
+                // VPN transports carry their whole config/node as a base64url secret in
+                // the pasted URL (`wireguard://wg:<conf>@host:port`, `mihomo://node:<json>@host:port`).
+                // The store keeps the raw config in the password slot and re-encodes it in
+                // `Proxy::url`, so decode once here before saving; otherwise it would be
+                // double-encoded and launch would fail with `... is not Key = Value`.
+                let whole_config = |scheme: &str, secret: Option<&str>| -> anyhow::Result<Option<String>> {
+                    let Some(sec) = secret else { return Ok(None) };
+                    if scheme == "wireguard" || scheme == "mihomo" {
+                        use base64::Engine;
+                        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(sec.trim_end_matches('='))
+                            .map_err(|_| anyhow::anyhow!("the {scheme} config in this proxy is damaged (not base64url)"))?;
+                        return Ok(Some(String::from_utf8(raw).map_err(|_| anyhow::anyhow!("the {scheme} config in this proxy is not UTF-8"))?));
+                    }
+                    Ok(Some(sec.to_string()))
+                };
                 let mut saved = Vec::new();
                 let mut rejected = Vec::new();
                 for (line_no, parsed) in fury_shared::proxy_list::parse_block(&text) {
@@ -1571,14 +1587,22 @@ impl Agent {
                             } else {
                                 format!("{prefix} {}:{}", p.host, p.port)
                             };
+                            let password = match whole_config(&p.scheme, p.password.as_deref()) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    rejected.push(json!({ "line": line_no, "error": e.to_string(), "code": "badConfig" }));
+                                    continue;
+                                }
+                            };
+                            let username = if p.scheme == "wireguard" || p.scheme == "mihomo" { None } else { p.username.clone() };
                             let proxy = Proxy {
                                 id: String::new(),
                                 name,
                                 kind: p.scheme.clone(),
                                 host: p.host.clone(),
                                 port: p.port,
-                                username: p.username.clone(),
-                                password: p.password.clone(),
+                                username,
+                                password,
                                 last_country: None,
                                 last_ip: None,
                                 last_timezone: None,
@@ -2070,7 +2094,7 @@ impl Agent {
                     p.fp_seed = 0;
                     p.name = pattern.replace("{n}", &i.to_string());
                     if pick_persona {
-                        p.persona_id = fury_shared::catalogue::pick_weighted_on(rand::random(), os).id;
+                        p.persona_id = crate::personas::pick_weighted_on(rand::random(), os).id;
                     }
                     let persona_os = crate::personas::load(&p.persona_id).ok().map(|persona| {
                         p.overrides.settle_for_new_profile(&persona);
@@ -3544,9 +3568,11 @@ impl Agent {
         // The window's name on the Windows taskbar (patch 0904). Not part of
         // the persona: it is what the operator calls the profile, and nothing
         // a page can read -- the window title is the browser's own.
-        if let Some(name) = crate::dock::display_name(&profile.name) {
-            config["window"] = serde_json::json!({ "profileName": name });
-        }
+        // Workaround (2026-12-21): the 0905 profile badge added a child that
+        // FlexLayout omits from paint order, tripping a Views CHECK on the
+        // Windows 159 first build. Do not pass window.profileName until that
+        // core patch is fixed; the browser window still carries the page title.
+        let _ = &profile.name;
 
         // Local mode has no roles to enforce: whoever can reach this socket
         // owns the machine and the data. Restrictions are a team-server concept

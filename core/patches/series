@@ -966,3 +966,15 @@
 # Windows: a profile with one Fury extension never got Docs Offline (145 s).
 # With a Fury config only --disable-extensions disables everything.
 0908-extensions-except-keeps-the-rest.patch
+
+# Chrome branding. The GN flag `is_chrome_branded = true` needs Google-internal
+# resources (chrome/updater/internal/branding_google.gni) that a public checkout
+# does not have, so the unbranded build sent only "Chromium" + GREASE in
+# Sec-CH-UA / navigator.userAgentData.brands and named itself Fury. This patch
+# makes the default Client Hints brand list the three-entry Chrome list
+# ("Google Chrome", "Chromium", GREASE — same seed and order as
+# GenerateBrandVersionList) and names the product Google Chrome in BRANDING
+# (version resource, version_info::GetProductName, chrome://version).
+# Per-profile overrides from patch 0011 still win when a Fury config sets
+# clientHints.brands.
+0910-chrome-branding.patch

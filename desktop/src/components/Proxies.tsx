@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
-import { Icon, IconButton } from "./Icon";
+import { IconButton } from "./Icon";
 import { useCallback, useEffect, useState } from "react";
 import { api, type LocalProxy, type Profile } from "../api";
 import { flag } from "../flag";
@@ -10,7 +10,6 @@ import { useAsk } from "./Ask";
 import { ProxyForm, addedByMe, proxyLock } from "./ProxyForm";
 import { ProxyPaste } from "./ProxyPaste";
 import { MihomoImport } from "./MihomoImport";
-import { PartnerCard } from "./Partner";
 import { sortRows, useSort } from "../sort";
 import { SortTh } from "./SortTh";
 import { proxyExit, type ProxyAction } from "../proxyAction";
@@ -52,7 +51,6 @@ export function Proxies({
   const [editing, setEditing] = useState<LocalProxy | null | undefined>(undefined);
   const [pasting, setPasting] = useState(false);
   const [subscribing, setSubscribing] = useState(false);
-  const [shopping, setShopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState<{ done: number; total: number } | null>(null);
 
@@ -149,11 +147,6 @@ export function Proxies({
           </span>
         )}
         <div className="spacer" />
-        {rows.length > 0 && (
-          <button className="partnerBuy" aria-expanded={shopping} onClick={() => setShopping((v) => !v)}>
-            <Icon name="tag" size={14} /> {t("partner.buy")} <span className="partnerPill">{t("partner.upTo")}</span>
-          </button>
-        )}
         <IconButton icon="refresh" label={t("bar.refresh")} onClick={() => void load()} />
       </div>
 
@@ -175,13 +168,10 @@ export function Proxies({
         </div>
       )}
 
-      {shopping && rows.length > 0 && <PartnerCard onHide={() => setShopping(false)} />}
-
       <div className="tableWrap">
         {rows.length === 0 ? (
           <div className="pad">
             <p className="empty">{t("px.none")}</p>
-            <PartnerCard />
           </div>
         ) : (
           <table className="grid">

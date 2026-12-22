@@ -38,10 +38,12 @@ use std::net::{IpAddr, SocketAddr};
 use anyhow::{bail, Context, Result};
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp;
+use smoltcp::iface::SocketHandle;
+use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{IpAddress, IpCidr};
+use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::mpsc;
 
 /// Inside a WireGuard tunnel the usable MTU is 1420: 1500 less 60 for the outer
 /// IPv6 header, 8 for UDP and 32 for WireGuard's own framing. Providers publish
@@ -52,6 +54,10 @@ const MTU: usize = 1420;
 /// Buffers per connection. A browser opens many, so this is per-socket cost.
 const RX_BUF: usize = 64 * 1024;
 const TX_BUF: usize = 64 * 1024;
+
+/// Chunks a connection's pump task may hold in each direction. Bounds memory
+/// per connection and lets a slow reader push back through the TCP window.
+const PUMP_CHUNKS: usize = 16;
 
 /// The device smoltcp writes to: two queues, drained by the task that owns it.
 #[derive(Default)]
@@ -118,25 +124,88 @@ struct Dial {
     /// The persona's OS: the packets this connection is made of are the
     /// site's whole view of the machine's TCP (`syn_shape`).
     os: crate::syn_shape::Os,
-    /// The task's end of the duplex pair; the caller keeps the other.
-    stream: DuplexStream,
+    /// Chunks the connection's pump task read from the caller.
+    from_caller: mpsc::Receiver<Vec<u8>>,
+    /// Chunks for the pump task to write to the caller.
+    to_caller: mpsc::Sender<Vec<u8>>,
     /// Answered once the connection is up or has failed, so `dial` can report
     /// a refusal rather than handing back a stream that silently never works.
     ready: tokio::sync::oneshot::Sender<Result<()>>,
 }
 
-/// A running tunnel with a TCP stack on it.
+/// Buffers per UDP socket inside the tunnel. One datagram is at most the
+/// tunnel MTU; a handful of packets in each direction is enough for DNS, QUIC
+/// and STUN-style traffic without letting a flood pin memory.
+const UDP_PACKETS: usize = 32;
+const UDP_BUF: usize = 64 * 1024;
+
+/// A datagram a caller's UDP handle wants to put on the wire.
+struct UdpSend {
+    to: SocketAddr,
+    payload: Vec<u8>,
+    done: tokio::sync::oneshot::Sender<Result<()>>,
+}
+
+/// A UDP socket inside the tunnel, handed out by [`Stack::udp`].
+///
+/// Bound to one ephemeral port on the tunnel address, like an OS UDP socket
+/// after `bind(0)`: `send_to` may target any destination, and replies that
+/// come back to that port are returned by `recv_from` with their sender.
+pub struct UdpSocket {
+    out: mpsc::UnboundedSender<UdpSend>,
+    incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<(SocketAddr, Vec<u8>)>>,
+}
+
+impl UdpSocket {
+    /// Sends one datagram through the tunnel.
+    pub async fn send_to(&self, to: SocketAddr, payload: &[u8]) -> Result<()> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.out
+            .send(UdpSend { to, payload: payload.to_vec(), done })
+            .map_err(|_| anyhow::anyhow!("the tunnel is no longer running"))?;
+        wait.await
+            .map_err(|_| anyhow::anyhow!("the tunnel stopped while sending"))?
+    }
+
+    /// Waits for the next datagram addressed to this socket's port.
+    pub async fn recv_from(&self) -> Result<(SocketAddr, Vec<u8>)> {
+        self.incoming
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("the tunnel is no longer running"))
+    }
+
+    pub fn try_recv_from(&self) -> Result<(SocketAddr, Vec<u8>)> {
+        self.incoming
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("a receive is already waiting"))
+            .and_then(|mut rx| {
+                rx.try_recv()
+                    .map_err(|_| anyhow::anyhow!("no datagram is waiting"))
+            })
+    }
+}
+
+/// A running tunnel with a TCP stack and UDP sockets on it.
 pub struct Stack {
     /// Set once the peer has answered a handshake (`Tunnel::handshaken`).
     answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dials: tokio::sync::mpsc::Sender<Dial>,
     resolves: tokio::sync::mpsc::Sender<Resolve>,
+    udp_opens: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Result<UdpSocket>>>,
+    /// Wakes the stack task when a connection's pump task has caller data.
+    nudges: mpsc::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Stack {
     /// Brings the tunnel up and starts the stack.
-    pub async fn start(config: &crate::wireguard::Config) -> Result<Stack> {
+    pub async fn start(
+        config: &crate::wireguard::Config,
+        answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Stack> {
         let tunnel = crate::wg_tunnel::Tunnel::connect(config).await?;
 
         // The address the peer assigned. `Address = 10.2.0.2/32` in the config;
@@ -173,9 +242,11 @@ impl Stack {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Dial>(32);
         let (rtx, rrx) = tokio::sync::mpsc::channel::<Resolve>(32);
-        let answered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let task = tokio::spawn(run(tunnel, addr, prefix, servers, answered.clone(), rx, rrx));
-        Ok(Stack { answered, dials: tx, resolves: rtx, task })
+        let (utx, urx) = tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<Result<UdpSocket>>>(16);
+        let (ntx, nrx) = mpsc::channel::<()>(1);
+        answered.store(false, std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(run(tunnel, addr, prefix, servers, answered.clone(), rx, rrx, urx, nrx));
+        Ok(Stack { answered, dials: tx, resolves: rtx, udp_opens: utx, nudges: ntx, task })
     }
 
     /// Resolves a name using the peer's resolvers, inside the tunnel.
@@ -204,15 +275,65 @@ impl Stack {
     /// accident, resolving through the machine rather than through the exit —
     /// which is the leak the whole tunnel exists to prevent.
     pub async fn dial(&self, to: SocketAddr, os: crate::syn_shape::Os) -> Result<DuplexStream> {
-        let (mine, theirs) = tokio::io::duplex(RX_BUF);
+        let (mine, mut theirs) = tokio::io::duplex(RX_BUF);
+
+        // The connection's own task owns the tunnel's end of the duplex pair and
+        // the only awaits on it. Doing that waiting inside the stack task — as
+        // a `timeout(1 ms, read)` per connection — stalled every other
+        // connection, DNS lookup included, for a whole Windows timer tick
+        // (15.6 ms) on every pass: measured at ~65 passes a second and ~80 KB/s
+        // through the tunnel with one download in flight (22.12.2026).
+        let (to_caller, mut to_caller_rx) = mpsc::channel::<Vec<u8>>(PUMP_CHUNKS);
+        let (from_caller_tx, from_caller) = mpsc::channel::<Vec<u8>>(PUMP_CHUNKS);
+        let nudge = self.nudges.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            loop {
+                tokio::select! {
+                    read = theirs.read(&mut buf) => match read {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if from_caller_tx.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                            // The stack task may be asleep in its 20 ms tick.
+                            let _ = nudge.try_send(());
+                        }
+                    },
+                    chunk = to_caller_rx.recv() => match chunk {
+                        Some(chunk) => {
+                            if theirs.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                }
+            }
+            // Dropping both ends closes the caller's stream and tells the stack
+            // task (from_caller disconnected) to close the socket.
+        });
+
         let (ready, done) = tokio::sync::oneshot::channel();
         self.dials
-            .send(Dial { to, os, stream: theirs, ready })
+            .send(Dial { to, os, from_caller, to_caller, ready })
             .await
             .map_err(|_| anyhow::anyhow!("the tunnel is no longer running"))?;
         done.await
             .map_err(|_| anyhow::anyhow!("the tunnel stopped while connecting"))??;
         Ok(mine)
+    }
+
+    /// Opens a UDP socket inside the tunnel, bound to an ephemeral port on the
+    /// tunnel address.
+    pub async fn udp(&self) -> Result<UdpSocket> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.udp_opens
+            .send(done)
+            .await
+            .map_err(|_| anyhow::anyhow!("the tunnel is no longer running"))?;
+        wait.await
+            .map_err(|_| anyhow::anyhow!("the tunnel stopped while opening UDP"))?
     }
 }
 
@@ -253,7 +374,15 @@ impl Drop for Stack {
 /// opened and closed.
 pub struct Shared {
     config: crate::wireguard::Config,
-    stack: tokio::sync::OnceCell<Stack>,
+    /// The live stack, if one has been started. Not a `OnceCell`: a tunnel
+    /// task that ends (a dropped UDP socket, a socket error, a peer that went
+    /// away) must not leave every later dial refusing with "the tunnel is no
+    /// longer running" until the agent restarts. When the task has finished,
+    /// the next caller starts a fresh tunnel under the same config.
+    stack: tokio::sync::Mutex<Option<std::sync::Arc<Stack>>>,
+    /// Answered-handshake flag for the current stack. Reset when a new one
+    /// starts, so `answered()` never reports a previous tunnel's handshake.
+    answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Shared {
@@ -265,13 +394,27 @@ impl Shared {
         if let Some(same) = live.iter().filter_map(Weak::upgrade).find(|s| s.config == config) {
             return same;
         }
-        let shared = Arc::new(Shared { config, stack: tokio::sync::OnceCell::new() });
+        let shared = Arc::new(Shared {
+            config,
+            stack: tokio::sync::Mutex::new(None),
+            answered: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
         live.push(Arc::downgrade(&shared));
         shared
     }
 
-    async fn stack(&self) -> Result<&Stack> {
-        self.stack.get_or_try_init(|| Stack::start(&self.config)).await
+    async fn stack(&self) -> Result<std::sync::Arc<Stack>> {
+        let mut slot = self.stack.lock().await;
+        if let Some(stack) = slot.as_ref() {
+            if !stack.task.is_finished() {
+                return Ok(stack.clone());
+            }
+        }
+        let stack = std::sync::Arc::new(
+            Stack::start(&self.config, self.answered.clone()).await?,
+        );
+        *slot = Some(stack.clone());
+        Ok(stack)
     }
 
     pub async fn resolve(&self, name: &str) -> Result<IpAddr> {
@@ -281,11 +424,25 @@ impl Shared {
     /// Whether the peer has ever answered this tunnel's handshake. False for a
     /// tunnel nothing has dialled yet.
     pub fn answered(&self) -> bool {
-        self.stack.get().is_some_and(|s| s.answered.load(std::sync::atomic::Ordering::Relaxed))
+        self.answered.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub async fn dial(&self, to: SocketAddr, os: crate::syn_shape::Os) -> Result<DuplexStream> {
         self.stack().await?.dial(to, os).await
+    }
+
+    /// Opens a UDP socket inside the shared tunnel, starting it if necessary.
+    pub async fn udp(&self) -> Result<UdpSocket> {
+        self.stack().await?.udp().await
+    }
+
+    /// Whether the current tunnel task is alive (tests and diagnostics).
+    pub async fn running(&self) -> bool {
+        self.stack
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| !s.task.is_finished())
     }
 }
 
@@ -301,6 +458,7 @@ fn free_port(sockets: &SocketSet<'_>, range: std::ops::RangeInclusive<u16>) -> u
         .iter()
         .filter_map(|(_, s)| match s {
             smoltcp::socket::Socket::Tcp(t) => t.local_endpoint().map(|e| e.port),
+            smoltcp::socket::Socket::Udp(u) => Some(u.endpoint().port).filter(|p| *p != 0),
             _ => None,
         })
         .collect();
@@ -320,6 +478,8 @@ async fn run(
     answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mut dials: tokio::sync::mpsc::Receiver<Dial>,
     mut resolves: tokio::sync::mpsc::Receiver<Resolve>,
+    mut udp_opens: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<Result<UdpSocket>>>,
+    mut nudges: mpsc::Receiver<()>,
 ) {
     let mut wire = Wire::default();
     let mut iface = Interface::new(
@@ -348,6 +508,13 @@ async fn run(
     let mut queries: Vec<(smoltcp::socket::dns::QueryHandle, String, tokio::sync::oneshot::Sender<Result<IpAddr>>)> =
         Vec::new();
     let mut pumps: HashMap<smoltcp::iface::SocketHandle, Pump> = HashMap::new();
+    // UDP sockets inside the tunnel: one smoltcp socket per open handle, each
+    // bound to its own ephemeral port so replies land on the socket that sent.
+    struct UdpPump {
+        out: mpsc::UnboundedReceiver<UdpSend>,
+        incoming: mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>,
+    }
+    let mut udp_socks: HashMap<SocketHandle, UdpPump> = HashMap::new();
     let mut shaper = crate::syn_shape::Shaper::new();
     let mut packet = Vec::new();
 
@@ -376,7 +543,15 @@ async fn run(
                 let endpoint = (IpAddress::from(dial.to.ip()), dial.to.port());
                 match s.connect(iface.context(), endpoint, port) {
                     Ok(()) => {
-                        pumps.insert(handle, Pump { stream: dial.stream, ready: Some(dial.ready), out: Vec::new() });
+                        pumps.insert(
+                            handle,
+                            Pump {
+                                to_caller: dial.to_caller,
+                                from_caller: dial.from_caller,
+                                ready: Some(dial.ready),
+                                out: Vec::new(),
+                            },
+                        );
                     }
                     Err(e) => {
                         let _ = dial.ready.send(Err(anyhow::anyhow!("{e:?}")));
@@ -395,6 +570,38 @@ async fn run(
                     }
                 }
             }
+
+            // A UDP socket wanted.
+            Some(open) = udp_opens.recv() => {
+                let mut socket = udp::Socket::new(
+                    udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; UDP_PACKETS], vec![0u8; UDP_BUF]),
+                    udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; UDP_PACKETS], vec![0u8; UDP_BUF]),
+                );
+                // An ephemeral port in the range Windows hands out, the OS
+                // most personas claim.
+                let port = free_port(&sockets, 49152..=65535);
+                let res = socket
+                    .bind((IpAddress::from(addr), port))
+                    .map_err(|e| anyhow::anyhow!("could not bind a UDP socket inside the tunnel: {e}"));
+                match res {
+                    Ok(()) => {
+                        let handle = sockets.add(socket);
+                        let (out_tx, out_rx) = mpsc::unbounded_channel();
+                        let (in_tx, in_rx) = mpsc::unbounded_channel();
+                        udp_socks.insert(handle, UdpPump { out: out_rx, incoming: in_tx });
+                        let _ = open.send(Ok(UdpSocket {
+                            out: out_tx,
+                            incoming: tokio::sync::Mutex::new(in_rx),
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = open.send(Err(e));
+                    }
+                }
+            }
+
+            // A connection's pump task has caller data waiting.
+            Some(()) = nudges.recv() => {}
 
             // A datagram from the peer.
             got = tunnel.recv_packet(&mut packet) => {
@@ -479,37 +686,52 @@ async fn run(
                 }
             }
 
-            // Tunnel -> caller.
-            if socket.can_recv() {
+            // Tunnel -> caller. Only take data off the socket while the pump
+            // task has room for it, so a slow reader pushes back through the
+            // TCP window instead of growing memory here.
+            while socket.can_recv() && pump.to_caller.capacity() > 0 {
                 let mut buf = [0u8; 8192];
-                if let Ok(n) = socket.recv_slice(&mut buf) {
-                    if n > 0 && pump.stream.write_all(&buf[..n]).await.is_err() {
-                        finished.push(*handle);
-                        continue;
+                match socket.recv_slice(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        if pump.to_caller.try_send(buf[..n].to_vec()).is_err() {
+                            finished.push(*handle);
+                            break;
+                        }
                     }
+                    _ => break,
                 }
             }
 
-            // Caller -> tunnel. Read without blocking the loop: a socket with
-            // nothing to say must not stall every other connection.
-            if socket.can_send() {
-                let mut buf = [0u8; 8192];
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(1),
-                    pump.stream.read(&mut buf),
-                )
-                .await
-                {
-                    Ok(Ok(0)) => {
-                        socket.close();
-                        finished.push(*handle);
+            // Caller -> tunnel. Nothing in this loop waits on a caller: the
+            // pump task does every await, and a socket with nothing to say
+            // must not stall every other connection.
+            let mut caller_closed = false;
+            loop {
+                match pump.from_caller.try_recv() {
+                    Ok(chunk) => pump.out.extend_from_slice(&chunk),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        caller_closed = true;
+                        break;
                     }
-                    Ok(Ok(n)) => {
-                        let _ = socket.send_slice(&buf[..n]);
-                    }
-                    Ok(Err(_)) => finished.push(*handle),
-                    Err(_) => {}
                 }
+            }
+            while socket.can_send() && !pump.out.is_empty() {
+                match socket.send_slice(&pump.out) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        pump.out.drain(..n);
+                    }
+                    Err(_) => {
+                        pump.out.clear();
+                        break;
+                    }
+                }
+            }
+            if caller_closed {
+                socket.close();
+                finished.push(*handle);
+                continue;
             }
 
             if !socket.is_active() && pump.ready.is_none() {
@@ -520,13 +742,54 @@ async fn run(
             pumps.remove(&handle);
             sockets.remove(handle);
         }
+
+        // UDP: move datagrams between each socket and its handle.
+        let mut finished_udp: Vec<SocketHandle> = Vec::new();
+        for (handle, pump) in udp_socks.iter_mut() {
+            let socket = sockets.get_mut::<udp::Socket>(*handle);
+            while socket.can_recv() {
+                match socket.recv() {
+                    Ok((data, meta)) => {
+                        let from = SocketAddr::new(
+                            std::net::IpAddr::from(IpAddress::from(meta.endpoint.addr)),
+                            meta.endpoint.port,
+                        );
+                        let _ = pump.incoming.send((from, data.to_vec()));
+                    }
+                    Err(_) => break,
+                }
+            }
+            loop {
+                match pump.out.try_recv() {
+                    Ok(UdpSend { to, payload, done }) => {
+                        let ep = IpEndpoint::new(IpAddress::from(to.ip()), to.port());
+                        let result = socket.send_slice(&payload, ep).map_err(|e| {
+                            anyhow::anyhow!("could not send a UDP datagram through the tunnel: {e}")
+                        });
+                        let _ = done.send(result);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        finished_udp.push(*handle);
+                        break;
+                    }
+                }
+            }
+        }
+        for handle in finished_udp {
+            udp_socks.remove(&handle);
+            sockets.remove(handle);
+        }
     }
 }
 
 struct Pump {
-    stream: DuplexStream,
+    /// Tunnel -> caller, written out by the connection's pump task.
+    to_caller: mpsc::Sender<Vec<u8>>,
+    /// Caller -> tunnel, read by the connection's pump task.
+    from_caller: mpsc::Receiver<Vec<u8>>,
     ready: Option<tokio::sync::oneshot::Sender<Result<()>>>,
-    #[allow(dead_code)]
+    /// Bytes waiting for room in the socket's send buffer.
     out: Vec<u8>,
 }
 
@@ -586,7 +849,7 @@ mod tests {
         let config = crate::wireguard::Config::parse(&text).expect("a valid config");
         assert!(config.dns.is_empty(), "the fixture must have no DNS line");
 
-        let err = Stack::start(&config).await.unwrap_err().to_string();
+        let err = Stack::start(&config, Default::default()).await.unwrap_err().to_string();
         assert!(err.contains("DNS"), "{err}");
         assert!(
             err.contains("resolver"),
@@ -713,5 +976,116 @@ mod tests {
         let mut buf = [0u8; 256];
         assert_eq!(silent.recv(&mut buf).await.unwrap(), 148, "a handshake initiation went out");
         assert!(!shared.answered());
+    }
+
+    /// A UDP datagram and its reply survive a real handshake: the first
+    /// datagram triggers the handshake (boringtun hands back the initiation and
+    /// drops the payload), the tunnel must not lose it, the peer sees the real
+    /// IPv4/UDP packet, and its answer reaches `recv_from` with the sender.
+    #[tokio::test]
+    async fn a_udp_datagram_survives_the_handshake_and_its_reply_comes_back() {
+        use base64::Engine;
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519::{PublicKey, StaticSecret};
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+
+        let client = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let server = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let mut peer = Tunn::new(server.clone(), PublicKey::from(&client), None, None, 7, None);
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let conf = format!(
+            "[Interface]\nPrivateKey = {}\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n\
+             [Peer]\nPublicKey = {}\nEndpoint = 127.0.0.1:{port}\nAllowedIPs = 0.0.0.0/0\n",
+            b64(&client.to_bytes()),
+            b64(PublicKey::from(&server).as_bytes())
+        );
+        let shared = Shared::for_config(crate::wireguard::Config::parse(&conf).unwrap());
+        let udp = shared.udp().await.unwrap();
+        let query: &[u8] = b"fury-udp-query";
+
+        let caller = tokio::spawn(async move {
+            udp.send_to("1.1.1.1:53".parse().unwrap(), query).await.unwrap();
+            udp.recv_from().await.unwrap()
+        });
+
+        let mut dgram = vec![0u8; 65536];
+        let mut out = vec![0u8; 65536];
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let (n, from) = socket.recv_from(&mut dgram).await.unwrap();
+                let mut input = &dgram[..n];
+                loop {
+                    match peer.decapsulate(Some(from.ip()), input, &mut out) {
+                        TunnResult::WriteToNetwork(d) => {
+                            let d = d.to_vec();
+                            socket.send_to(&d, from).await.unwrap();
+                        }
+                        TunnResult::WriteToTunnelV4(p, _) if p[9] == 17 => {
+                            let ihl = (p[0] & 0x0f) as usize * 4;
+                            assert_eq!(u16::from_be_bytes([p[ihl + 2], p[ihl + 3]]), 53, "destination port");
+                            let payload = p[ihl + 8..].to_vec();
+                            // Answer: IPv4/UDP with source and destination
+                            // swapped, checksum zeroed (optional for IPv4 UDP).
+                            let mut reply = p.to_vec();
+                            let src: [u8; 4] = p[12..16].try_into().unwrap();
+                            let dst: [u8; 4] = p[16..20].try_into().unwrap();
+                            reply[12..16].copy_from_slice(&dst);
+                            reply[16..20].copy_from_slice(&src);
+                            let sport: [u8; 2] = p[ihl..ihl + 2].try_into().unwrap();
+                            let dport: [u8; 2] = p[ihl + 2..ihl + 4].try_into().unwrap();
+                            reply[ihl..ihl + 2].copy_from_slice(&dport);
+                            reply[ihl + 2..ihl + 4].copy_from_slice(&sport);
+                            reply[ihl + 6..ihl + 8].fill(0);
+                            reply.truncate(ihl + 8);
+                            reply.extend_from_slice(b"fury-udp-reply");
+                            let mut enc = [0u8; 2048];
+                            match peer.encapsulate(&reply, &mut enc) {
+                                TunnResult::WriteToNetwork(d) => {
+                                    let d = d.to_vec();
+                                    socket.send_to(&d, from).await.unwrap();
+                                }
+                                other => panic!("peer could not encrypt the reply: {other:?}"),
+                            }
+                            return payload;
+                        }
+                        _ => break,
+                    }
+                    input = &[];
+                }
+            }
+        })
+        .await
+        .expect("no UDP datagram came through the tunnel");
+
+        assert_eq!(seen, query, "the peer received the UDP payload intact");
+        let (from, reply) = caller.await.unwrap();
+        assert_eq!(from.ip(), "1.1.1.1".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(from.port(), 53);
+        assert_eq!(reply, b"fury-udp-reply");
+        assert!(shared.answered(), "the handshake completed");
+    }
+
+    /// A tunnel whose stack task has ended must be started again by the next
+    /// caller, not leave the shared slot poisoned with "the tunnel is no longer
+    /// running" for the rest of the agent's life.
+    #[tokio::test]
+    async fn a_finished_tunnel_is_started_again_by_the_next_caller() {
+        const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let conf = format!(
+            "[Interface]\nPrivateKey = {KEY}\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\n\
+             [Peer]\nPublicKey = {KEY}\nEndpoint = 127.0.0.1:{port}\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let shared = Shared::for_config(crate::wireguard::Config::parse(&conf).unwrap());
+        let first = shared.stack().await.unwrap();
+        assert!(shared.running().await);
+        first.task.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(!shared.running().await, "the aborted task must be seen as finished");
+        let second = shared.stack().await.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &second), "a fresh tunnel, not the dead one");
+        assert!(shared.running().await);
     }
 }

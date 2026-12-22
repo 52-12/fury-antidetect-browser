@@ -84,7 +84,7 @@ pub struct PersonaSummary {
 
 pub fn catalogue() -> Vec<PersonaSummary> {
     let builtin: Vec<String> = fury_shared::catalogue::all().into_iter().map(|p| p.id).collect();
-    let mut personas = all();
+    let mut personas = available();
     // Commonest first. Sorting here rather than in the table keeps the table
     // grouped by family, which is how it is read and edited.
     personas.sort_by(|a, b| b.weight.total_cmp(&a.weight));
@@ -124,6 +124,78 @@ pub fn all() -> Vec<Persona> {
     out
 }
 
+/// Hardware tier of a GPU renderer, used to keep the picker to machines this host can
+/// honestly stand behind. Higher is stronger; `None` is a GPU not on the table.
+fn gpu_rank(renderer: &str) -> Option<u32> {
+    let r = renderer.to_ascii_lowercase();
+    const RANKS: &[(&str, u32)] = &[
+        ("rtx 5090", 250), ("rtx 4090", 200), ("rtx 4080", 180), ("rtx 4070", 160),
+        ("rtx 4060", 120), ("rtx 3080", 140), ("rtx 3070 ti", 115), ("rtx 3070", 110),
+        ("rtx 3060 ti", 100), ("rtx 3060", 95), ("rtx 3050", 70),
+        ("rtx 2080", 90), ("rtx 2070", 80), ("rtx 2060", 65),
+        ("rx 7600", 105), ("rx 6700", 95), ("rx 6600", 75), ("rx 580", 35),
+        ("gtx 1080", 70), ("gtx 1070", 60), ("gtx 1060", 40),
+        ("gtx 1660", 60), ("gtx 1650 super", 50), ("gtx 1650", 45), ("gtx 950", 25),
+        ("iris", 30), ("uhd graphics 630", 20), ("uhd graphics 620", 18),
+        ("uhd graphics", 18), ("radeon(tm) graphics", 22),
+        ("mali", 15), ("adreno", 15),
+    ];
+    RANKS.iter().find(|(name, _)| r.contains(name)).map(|(_, rank)| *rank)
+}
+
+#[cfg(windows)]
+fn host_memory_gb() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetPhysicallyInstalledSystemMemory(total: *mut u64) -> i32;
+    }
+    let mut kb = 0u64;
+    let ok = unsafe { GetPhysicallyInstalledSystemMemory(&mut kb) };
+    if ok != 0 && kb > 0 { (kb / (1024 * 1024)) as u32 } else { 0 }
+}
+
+#[cfg(not(windows))]
+fn host_memory_gb() -> u32 { 0 }
+
+const HOST_GPU: &str = "NVIDIA GeForce GTX 1650 SUPER";
+
+fn host_limits() -> (u32, u32, u32) {
+    let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(6);
+    let memory = std::env::var("FURY_HOST_MEMORY_GB").ok().and_then(|s| s.trim().parse::<u32>().ok()).filter(|n| *n > 0)
+        .unwrap_or_else(host_memory_gb);
+    let memory = if memory == 0 { 16 } else { memory };
+    let gpu = std::env::var("FURY_HOST_GPU_MODEL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| HOST_GPU.to_string());
+    let rank = gpu_rank(&gpu).unwrap_or(50);
+    (cores, memory, rank)
+}
+
+/// Personas from the catalogue and the machine folders that do not exceed this host's
+/// real CPU thread count, physical memory or GPU tier. A persona claiming a stronger
+/// card than the host is removed rather than merely discouraged: it cannot be backed
+/// by the host's adapter limits, and the picker must not offer it.
+pub fn available() -> Vec<Persona> {
+    let (cores, memory, rank) = host_limits();
+    all().into_iter().filter(|p| {
+        p.cpu.cores <= cores
+            && p.memory_gb <= memory
+            && gpu_rank(&p.gpu.webgl_renderer).is_some_and(|r| r <= rank)
+    }).collect()
+}
+
+/// Weighted machine pick over the host-filtered set; the same distribution rule as
+/// `fury_shared::catalogue::pick_weighted_on`, without introducing a too-strong GPU.
+pub fn pick_weighted_on(roll: u64, os: Option<&str>) -> Persona {
+    let all = available();
+    let same: Vec<Persona> = all.iter().filter(|p| os.is_none_or(|o| p.os.name == o)).cloned().collect();
+    let pool = if same.is_empty() { all } else { same };
+    let total: f64 = pool.iter().map(|p| p.weight).sum();
+    if total <= 0.0 { return pool.into_iter().next().expect("at least one host-eligible persona"); }
+    let unit = (roll >> 11) as f64 / (1u64 << 53) as f64;
+    let mut cursor = unit * total;
+    for p in &pool { cursor -= p.weight; if cursor < 0.0 { return p.clone(); } }
+    pool.into_iter().next_back().expect("at least one host-eligible persona")
+}
+
 fn load_dir(dir: &std::path::Path, out: &mut Vec<Persona>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -142,7 +214,7 @@ fn load_dir(dir: &std::path::Path, out: &mut Vec<Persona>) {
 }
 
 pub fn load(id: &str) -> anyhow::Result<Persona> {
-    all()
+    available()
         .into_iter()
         .find(|p| p.id == id)
         .ok_or_else(|| anyhow::anyhow!("no persona {id:?}"))

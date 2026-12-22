@@ -116,3 +116,6 @@ disable_fieldtrial_testing_config = true
 # object file. Saying so here is cheaper than losing a build to a default that
 # changed upstream.
 use_siso = false
+
+# local-only (D: build, 16 GB RAM): limit parallel links
+concurrent_links = 1

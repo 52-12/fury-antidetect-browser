@@ -137,3 +137,6 @@ disable_fieldtrial_testing_config = true
 # output directory ninja created — "run gn clean", which throws away every
 # object file.
 use_siso = false
+
+# local-only (D: build, 16 GB RAM): limit parallel links
+concurrent_links = 1

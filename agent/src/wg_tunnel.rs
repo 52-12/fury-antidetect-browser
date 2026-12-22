@@ -53,11 +53,23 @@ use boringtun::noise::{Tunn, TunnResult};
 /// exact: `encapsulate` writes into it and a short buffer is a silent truncation.
 const MAX_DATAGRAM: usize = 2048;
 
+/// How many UDP datagrams may wait for the first handshake to finish.
+///
+/// boringtun drops the packet that triggers a handshake: `encapsulate` returns
+/// the handshake initiation instead of the encrypted payload. TCP does not
+/// care, smoltcp retransmits the SYN; UDP has no retransmission, so the first
+/// DNS query or QUIC Initial a profile sends would otherwise vanish and wait
+/// for the client to retry seconds later. They are remembered here and sent
+/// as soon as the peer has answered.
+const MAX_PENDING_UDP: usize = 32;
+
 /// One peer, encrypting and decrypting for one profile.
 pub struct Tunnel {
     tunn: Tunn,
     peer: SocketAddr,
     socket: tokio::net::UdpSocket,
+    /// UDP packets that hit a not-yet-answered handshake (see MAX_PENDING_UDP).
+    pending: Vec<Vec<u8>>,
 }
 
 impl Tunnel {
@@ -101,7 +113,7 @@ impl Tunnel {
             .await
             .with_context(|| format!("pointing the socket at {peer}"))?;
 
-        Ok(Tunnel { tunn, peer, socket })
+        Ok(Tunnel { tunn, peer, socket, pending: Vec::new() })
     }
 
     pub fn peer(&self) -> SocketAddr {
@@ -119,17 +131,62 @@ impl Tunnel {
         match self.tunn.encapsulate(packet, &mut buf) {
             TunnResult::WriteToNetwork(datagram) => {
                 let sent = datagram.len();
-                self.socket.send(datagram).await?;
                 // A handshake initiation is 148 bytes and carries no payload.
                 // Distinguishing them matters: "sent" and "sent something
                 // instead" are different answers to the caller.
-                Ok(sent != HANDSHAKE_INITIATION_LEN)
+                let is_initiation = sent == HANDSHAKE_INITIATION_LEN;
+                // The datagram the caller handed in is not on the wire when a
+                // handshake went out in its place. Keep UDP payloads (the IP
+                // protocol byte at offset 9) until the handshake is answered;
+                // TCP is left to its own retransmission exactly as before.
+                if is_initiation && packet.len() > 9 && packet[9] == 17 && self.pending.len() < MAX_PENDING_UDP {
+                    self.pending.push(packet.to_vec());
+                }
+                self.socket.send(datagram).await?;
+                Ok(!is_initiation)
             }
             // Nothing to send is normal — a keepalive that is not due yet.
             TunnResult::Done => Ok(false),
             TunnResult::Err(e) => bail!("wireguard could not encapsulate: {e:?}"),
             _ => bail!("wireguard asked to write to the tunnel while sending"),
         }
+    }
+
+    /// Sends UDP packets that waited for the first handshake, once the peer has
+    /// answered it. Anything that still meets an unfinished handshake is put
+    /// back in order.
+    async fn flush_pending(&mut self) -> Result<()> {
+        if self.pending.is_empty() || !self.handshaken() {
+            return Ok(());
+        }
+        let waiting = std::mem::take(&mut self.pending);
+        let mut buf = [0u8; MAX_DATAGRAM];
+        let mut requeue: Vec<Vec<u8>> = Vec::new();
+        for packet in waiting {
+            match self.tunn.encapsulate(&packet, &mut buf) {
+                TunnResult::WriteToNetwork(datagram) => {
+                    if datagram.len() == HANDSHAKE_INITIATION_LEN {
+                        requeue.push(packet);
+                    }
+                    let datagram = datagram.to_vec();
+                    self.socket.send(&datagram).await?;
+                }
+                TunnResult::Done => {}
+                TunnResult::Err(e) => {
+                    tracing::debug!(error = ?e, "dropping a queued UDP datagram");
+                }
+                _ => {
+                    tracing::debug!("dropping a queued UDP datagram: unexpected tunnel result");
+                }
+            }
+        }
+        if self.pending.is_empty() {
+            self.pending = requeue;
+        } else {
+            requeue.extend(std::mem::take(&mut self.pending));
+            self.pending = requeue;
+        }
+        Ok(())
     }
 
     /// Waits for one datagram and returns the plaintext IP packet inside it,
@@ -159,7 +216,17 @@ impl Tunnel {
                     Step::Packet(p.to_vec())
                 }
                 TunnResult::Done => Step::Nothing,
-                TunnResult::Err(e) => bail!("wireguard could not decapsulate: {e:?}"),
+                // A datagram that cannot be decapsulated — a stale packet for
+                // a session we no longer hold (NoCurrentSession), a duplicate
+                // or a malformed packet from the network — is one datagram
+                // dropped, not a dead tunnel. Killing the stack task here used
+                // to strand the whole profile behind "the tunnel is no longer
+                // running" after a single stray packet; a real handshake
+                // failure still shows up as an unanswered tunnel.
+                TunnResult::Err(e) => {
+                    tracing::debug!(error = ?e, "dropping an undecryptable WireGuard datagram");
+                    Step::Nothing
+                }
             })
         }
 
@@ -168,6 +235,7 @@ impl Tunnel {
         // pattern is to keep calling it with an EMPTY input until it stops.
         // Skipping that is how a handshake completes on one side only — the
         // tunnel then looks established and carries nothing.
+        let mut got_payload = false;
         loop {
             match step(&mut self.tunn, input)? {
                 Step::Reply(reply) => {
@@ -177,11 +245,18 @@ impl Tunnel {
                 Step::Packet(packet) => {
                     out.clear();
                     out.extend_from_slice(&packet);
-                    return Ok(true);
+                    got_payload = true;
+                    break;
                 }
-                Step::Nothing => return Ok(false),
+                Step::Nothing => break,
             }
         }
+        // The handshake answer just went out (or this was data on an already
+        // established session): UDP datagrams that waited for it can go now.
+        if !self.pending.is_empty() && self.handshaken() {
+            self.flush_pending().await?;
+        }
+        Ok(got_payload)
     }
 
     /// Whether the peer has ever completed a handshake with us. A peer that
@@ -202,12 +277,15 @@ impl Tunnel {
         match self.tunn.update_timers(&mut buf) {
             TunnResult::WriteToNetwork(datagram) => {
                 self.socket.send(datagram).await?;
-                Ok(())
             }
-            TunnResult::Done => Ok(()),
+            TunnResult::Done => {}
             TunnResult::Err(e) => bail!("wireguard timer: {e:?}"),
-            _ => Ok(()),
+            _ => {}
         }
+        if !self.pending.is_empty() && self.handshaken() {
+            self.flush_pending().await?;
+        }
+        Ok(())
     }
 }
 
