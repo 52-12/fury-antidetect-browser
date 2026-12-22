@@ -1258,16 +1258,15 @@ fn hung_up(e: &io::Error) -> bool {
 /// into the sentence an operator needs and a second spelling of the same fact
 /// would be a second place to keep in step.
 async fn connect_upstream(host: &str, port: u16) -> Result<TcpStream, RelayError> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await {
-        Ok(Ok(s)) => Ok(s),
-        Ok(Err(e)) => Err(RelayError::UpstreamUnreachable(e)),
-        Err(_) => Err(RelayError::UpstreamUnreachable(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "{host}:{port} did not complete a connection within {} s",
-                CONNECT_TIMEOUT.as_secs()
-            ),
-        ))),
+    let attempt = async {
+        let addrs = resolve_here(host, port).await?;
+        connect_candidates(&addrs, TcpStream::connect)
+            .await
+            .map_err(RelayError::UpstreamUnreachable)
+    };
+    match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+        Ok(result) => result,
+        Err(_) => Err(timed_out(host, port, "complete a connection")),
     }
 }
 
@@ -1296,8 +1295,8 @@ async fn dial_local(host: &str, port: u16) -> Result<Conn, RelayError> {
     Ok(Conn::Tcp(connect_resolved(host, port, &addrs).await?))
 }
 
-/// This machine's resolver, within [`CONNECT_TIMEOUT`]. Only for the two
-/// paths that dial from here: no proxy, and `@local` hosts.
+/// This machine's resolver, within [`CONNECT_TIMEOUT`], for the proxy itself,
+/// no-proxy targets and `@local` hosts. Proxied targets never resolve here.
 async fn resolve_here(host: &str, port: u16) -> Result<Vec<SocketAddr>, RelayError> {
     let addrs: Vec<SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
@@ -1314,11 +1313,76 @@ async fn resolve_here(host: &str, port: u16) -> Result<Vec<SocketAddr>, RelayErr
 }
 
 /// Connect to addresses already resolved and checked — never the name again.
-async fn connect_resolved(host: &str, port: u16, addrs: &[SocketAddr]) -> Result<TcpStream, RelayError> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addrs)).await {
+async fn connect_resolved(
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+) -> Result<TcpStream, RelayError> {
+    match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_candidates(addrs, TcpStream::connect),
+    )
+    .await
+    {
         Ok(Ok(s)) => Ok(s),
         Ok(Err(e)) => Err(RelayError::UpstreamUnreachable(e)),
         Err(_) => Err(timed_out(host, port, "connect")),
+    }
+}
+
+/// Race only the supplied addresses. Both the proxy's first hop and checked
+/// direct/local targets use this scheduler; neither may resolve again here.
+/// Futures stay owned by the caller, so success, timeout and cancellation drop
+/// every losing socket without leaving a task that can connect afterwards.
+async fn connect_candidates<T, F>(
+    addrs: &[SocketAddr],
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> io::Result<T>
+where
+    F: std::future::Future<Output = io::Result<T>>,
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    use tokio::time::{sleep_until, Duration, Instant};
+
+    // Keep the resolver's preferred family and order within each family, but
+    // do not make every IPv4 answer wait behind all IPv6 answers (or vice versa).
+    let prefer_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (preferred, alternate): (Vec<_>, Vec<_>) = addrs
+        .iter()
+        .copied()
+        .partition(|addr| addr.is_ipv6() == prefer_v6);
+    let (mut preferred, mut alternate) = (preferred.into_iter(), alternate.into_iter());
+    let mut addresses = std::iter::from_fn(move || {
+        let addr = preferred.next().or_else(|| alternate.next());
+        std::mem::swap(&mut preferred, &mut alternate);
+        addr
+    });
+    let mut next = addresses.next();
+    let mut pending = FuturesUnordered::new();
+    let mut next_start = Instant::now();
+    let mut last_error = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
+    loop {
+        if pending.is_empty() && next.is_none() {
+            return Err(last_error);
+        }
+        tokio::select! {
+            biased;
+            Some(result) = pending.next(), if !pending.is_empty() => {
+                match result {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) => {
+                        last_error = error;
+                        // An explicit failure need not wait out the stagger.
+                        next_start = Instant::now();
+                    }
+                }
+            }
+            _ = sleep_until(next_start), if next.is_some() => {
+                pending.push(connect(next.take().expect("next address is present")));
+                next = addresses.next();
+                next_start = Instant::now() + Duration::from_millis(250);
+            }
+        }
     }
 }
 
@@ -3364,5 +3428,238 @@ mod tests {
         ctl_task.abort();
         udp_task.abort();
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_candidates_blackhole_does_not_hide_the_other_family() {
+        use std::cell::RefCell;
+        use std::time::Duration;
+
+        for addresses in [
+            ["[2001:db8::1]:80", "[2001:db8::2]:80", "192.0.2.1:80"],
+            ["192.0.2.1:80", "192.0.2.2:80", "[2001:db8::1]:80"],
+        ] {
+            let addrs = addresses.map(|addr| addr.parse::<SocketAddr>().unwrap());
+            let started = RefCell::new(Vec::new());
+            let begin = tokio::time::Instant::now();
+            let attempt = connect_candidates(&addrs, |addr| {
+                started.borrow_mut().push(addr);
+                async move {
+                    if addr == addrs[2] {
+                        Ok(addr)
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+            });
+            let result = tokio::time::timeout(Duration::from_secs(1), attempt).await;
+            assert!(
+                result.is_ok(),
+                "a pending first address hid a reachable other family"
+            );
+            assert_eq!(result.unwrap().unwrap(), addrs[2]);
+            assert_eq!(*started.borrow(), [addrs[0], addrs[2]]);
+            assert_eq!(begin.elapsed(), Duration::from_millis(250));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_candidates_same_family_fallback_and_fast_results() {
+        use std::cell::RefCell;
+        use std::time::Duration;
+
+        let addrs =
+            ["192.0.2.1:80", "192.0.2.2:80"].map(|addr| addr.parse::<SocketAddr>().unwrap());
+        for mode in ["fast", "refused", "pending"] {
+            let started = RefCell::new(Vec::new());
+            let begin = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                connect_candidates(&addrs, |addr| {
+                    started.borrow_mut().push(addr);
+                    async move {
+                        if addr == addrs[0] {
+                            match mode {
+                                "refused" => return Err(io::ErrorKind::ConnectionRefused.into()),
+                                "pending" => return std::future::pending().await,
+                                _ => {}
+                            }
+                        }
+                        Ok(addr)
+                    }
+                }),
+            )
+            .await
+            .expect("a pending candidate hid the next same-family address")
+            .unwrap();
+            assert_eq!(result, if mode == "fast" { addrs[0] } else { addrs[1] });
+            assert_eq!(started.borrow().len(), if mode == "fast" { 1 } else { 2 });
+            assert_eq!(
+                begin.elapsed(),
+                if mode == "pending" {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::ZERO
+                }
+            );
+        }
+    }
+
+    struct PendingConnect(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for PendingConnect {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_candidates_cancellation_and_deadline_drop_all_attempts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let addrs =
+            ["192.0.2.1:80", "[2001:db8::1]:80"].map(|addr| addr.parse::<SocketAddr>().unwrap());
+        for cancelled in [true, false] {
+            let active = Arc::new(AtomicUsize::new(0));
+            let mut attempt = Box::pin(connect_candidates(&addrs, |_| {
+                active.fetch_add(1, Ordering::SeqCst);
+                let guard = PendingConnect(active.clone());
+                async move {
+                    let _guard = guard;
+                    std::future::pending::<io::Result<()>>().await
+                }
+            }));
+            if cancelled {
+                tokio::select! {
+                    result = &mut attempt => panic!("pending attempts returned: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(251)) => {}
+                }
+                assert_eq!(
+                    active.load(Ordering::SeqCst),
+                    2,
+                    "both pending candidates must start"
+                );
+                drop(attempt);
+            } else {
+                let begin = tokio::time::Instant::now();
+                assert!(tokio::time::timeout(CONNECT_TIMEOUT, attempt)
+                    .await
+                    .is_err());
+                assert_eq!(begin.elapsed(), CONNECT_TIMEOUT);
+            }
+            assert_eq!(
+                active.load(Ordering::SeqCst),
+                0,
+                "no detached connect may survive"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_candidates_preserves_earlier_pending_attempts_until_a_winner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let addrs =
+            ["[2001:db8::1]:80", "192.0.2.1:80"].map(|addr| addr.parse::<SocketAddr>().unwrap());
+        let active = Arc::new(AtomicUsize::new(0));
+        let started = AtomicUsize::new(0);
+        let winner = connect_candidates(&addrs, |addr| {
+            started.fetch_add(1, Ordering::SeqCst);
+            active.fetch_add(1, Ordering::SeqCst);
+            let guard = PendingConnect(active.clone());
+            async move {
+                let _guard = guard;
+                if addr == addrs[0] {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Ok(addr)
+                } else {
+                    std::future::pending().await
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(winner, addrs[0]);
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_candidates_interleaves_both_families_in_resolver_order() {
+        use std::cell::RefCell;
+        use std::time::Duration;
+
+        for addresses in [
+            [
+                "[2001:db8::1]:80",
+                "[2001:db8::2]:80",
+                "[2001:db8::3]:80",
+                "192.0.2.1:80",
+                "192.0.2.2:80",
+            ],
+            [
+                "192.0.2.1:80",
+                "192.0.2.2:80",
+                "192.0.2.3:80",
+                "[2001:db8::1]:80",
+                "[2001:db8::2]:80",
+            ],
+        ] {
+            let addrs = addresses.map(|addr| addr.parse::<SocketAddr>().unwrap());
+            let started = RefCell::new(Vec::new());
+            let attempt = connect_candidates(&addrs, |addr| {
+                started
+                    .borrow_mut()
+                    .push((addr, tokio::time::Instant::now()));
+                std::future::pending::<io::Result<()>>()
+            });
+            assert!(tokio::time::timeout(Duration::from_secs(2), attempt)
+                .await
+                .is_err());
+            let started = started.borrow();
+            assert_eq!(
+                started.iter().map(|(addr, _)| *addr).collect::<Vec<_>>(),
+                [addrs[0], addrs[3], addrs[1], addrs[4], addrs[2]]
+            );
+            for pair in started.windows(2) {
+                assert_eq!(pair[1].1 - pair[0].1, Duration::from_millis(250));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_candidates_preserves_failure_and_rejects_empty_answers() {
+        let empty = connect_candidates::<(), _>(&[], |_| async { panic!("empty answer dialled") })
+            .await
+            .unwrap_err();
+        assert_eq!(empty.kind(), io::ErrorKind::InvalidInput);
+        let addrs =
+            ["192.0.2.1:80", "192.0.2.2:80"].map(|addr| addr.parse::<SocketAddr>().unwrap());
+        let error = connect_candidates::<(), _>(&addrs, |addr| async move {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                addr.to_string(),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(error.to_string(), addrs[1].to_string());
+    }
+
+    #[tokio::test]
+    async fn connect_resolved_never_resolves_the_checked_name_again() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = connect_resolved("must-not-resolve.invalid", addr.port(), &[addr])
+            .await
+            .unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        client.write_all(b"pinned").await.unwrap();
+        let mut bytes = [0; 6];
+        accepted.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"pinned");
     }
 }
