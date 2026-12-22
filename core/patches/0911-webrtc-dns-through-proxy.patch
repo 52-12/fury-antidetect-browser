@@ -1,0 +1,56 @@
+diff --git a/third_party/blink/renderer/platform/p2p/host_address_request.cc b/third_party/blink/renderer/platform/p2p/host_address_request.cc
+index 201e071..ca57e9f 100644
+--- a/third_party/blink/renderer/platform/p2p/host_address_request.cc
++++ b/third_party/blink/renderer/platform/p2p/host_address_request.cc
+@@ -5,10 +5,14 @@
+ #include "third_party/blink/renderer/platform/p2p/host_address_request.h"
+ 
+ #include <optional>
++#include <string>
+ #include <utility>
+ 
+ #include "base/feature_list.h"
+ #include "base/location.h"
++#include "base/strings/string_util.h"
++#include "base/task/sequenced_task_runner.h"
++#include "components/fury/fury_config.h"
+ #include "components/webrtc/net_address_utils.h"
+ #include "net/base/address_family.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -33,6 +37,36 @@ void P2PAsyncAddressResolver::Start(const webrtc::SocketAddress& host_name,
+   DCHECK_EQ(kStateCreated, state_);
+   DCHECK(dispatcher_);
+ 
++  // Fury (patch 0911). With the profile's synthetic WebRTC candidates in use
++  // (patch 0071, every proxied profile) the only names WebRTC ever asks this
++  // resolver for are the STUN and TURN servers a page configured. The regular
++  // path asks the browser's P2PSocketManager, whose HostResolver answers from
++  // the machine's own DNS, past the proxy: the wily.bot check saw the
++  // operator's resolver asked for the check's TURN host and counted it as a
++  // DNS leak. Answer with no addresses
++  // instead. WebRTC's TURN-over-TCP port takes an empty answer as "let the
++  // socket layer resolve it" (turn_port.cc: ResolveTurnAddress) and hands the
++  // host name, unresolved, to the P2P TCP socket, which dials through the
++  // HTTP proxy by name -- the relay resolves it inside the tunnel. Nothing on
++  // this machine asks its own resolver. mDNS names are not server names and
++  // keep their real path.
++  if (const fury::FuryConfig* fury = fury::FuryConfig::Get()) {
++    const std::string host = host_name.hostname();
++    if (fury->GetString("webrtc.publicIp").has_value() && !host.empty() &&
++        !base::EndsWith(host, ".local")) {
++      state_ = kStateSent;
++      done_callback_ = std::move(done_callback);
++      dispatcher_ = nullptr;
++      // Answer on the next turn of the loop, as the browser's reply would.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          blink::BindOnce(&P2PAsyncAddressResolver::OnResponse,
++                          scoped_refptr<P2PAsyncAddressResolver>(this),
++                          Vector<net::IPAddress>()));
++      return;
++    }
++  }
++
+   state_ = kStateSent;
+   done_callback_ = std::move(done_callback);
+   bool enable_mdns = base::FeatureList::IsEnabled(

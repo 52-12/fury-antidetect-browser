@@ -978,3 +978,15 @@
 # Per-profile overrides from patch 0011 still win when a Fury config sets
 # clientHints.brands.
 0910-chrome-branding.patch
+
+# WebRTC STUN/TURN host names resolved on this machine. With the synthetic
+# candidates of patch 0071 active (every proxied profile) WebRTC still asked
+# the browser's P2PSocketManager for the page's STUN/TURN server names, whose
+# HostResolver goes to the machine's own DNS and bypasses the proxy (the
+# wily.bot check saw the operator's resolver querying the check's TURN host
+# -> "DNS goes the same way as the connection: doubt").
+# The renderer-side address resolver now answers such names with no addresses;
+# WebRTC's TURN-over-TCP port then passes the host name unresolved to the P2P
+# TCP socket, which dials through the HTTP proxy by name and the relay
+# resolves it inside the tunnel. mDNS names keep the real path.
+0911-webrtc-dns-through-proxy.patch
