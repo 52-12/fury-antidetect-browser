@@ -300,6 +300,7 @@ export function Settings({
                       {t("nav.import")}
                     </button>
                   </div>
+                  {!hasProject && <p className="hint">{t("nav.exportPick")}</p>}
                 </div>
               )}
 

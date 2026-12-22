@@ -272,7 +272,13 @@ pub struct Agent {
     /// yet. Checked and taken under the `running` lock, with it, so that two
     /// launches of one profile cannot both get past "already open" in the
     /// seconds a launch takes (exit check, bundle pull). See [`Opening`].
+    ///
+    /// An extension being written into a profile holds a place here too, so
+    /// no browser starts on files that are half there.
     opening: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Cloned for as long as an extension install or copy runs, so that a
+    /// shell that quits does not end one half way. See [`Self::idle`].
+    installs: Arc<()>,
     /// Deliberately NOT a field holding the path. See [`Self::core`].
     /// Progress of a core download, if one was asked for. Shared rather than
     /// owned because the download outlives the IPC call that started it: 134 MB
@@ -285,6 +291,8 @@ pub struct Agent {
     warmer: Arc<crate::warm::Warmer>,
     /// Farming plans: warm-ups on a schedule, over days. See farm.rs.
     farms: Arc<Mutex<crate::farm::Farms>>,
+    /// How far the export or import that is running has got. See progress.rs.
+    transfer: crate::progress::Progress,
     /// A handle back to the Arc this agent lives in, for background work
     /// that outlives the IPC call that started it — a warm-up closing its
     /// browser through `stop`, so a team profile still pushes its bundle.
@@ -428,10 +436,12 @@ impl Agent {
             store,
             running: Mutex::new(HashMap::new()),
             opening: Default::default(),
+            installs: Default::default(),
             core_download: Default::default(),
             mirror: crate::mirror::Hub::new(),
             warmer: crate::warm::Warmer::new(),
             farms: Arc::new(Mutex::new(crate::farm::Farms::load(paths::farms_file()))),
+            transfer: Default::default(),
             exit_when_idle: std::sync::atomic::AtomicBool::new(false),
             me: std::sync::OnceLock::new(),
         });
@@ -566,13 +576,47 @@ impl Agent {
     }
 
     /// Nothing open and nothing in flight that this process has to finish:
-    /// no browser alive, no core download half done.
+    /// no browser alive, no core download half done, no export half written.
     async fn idle(&self) -> bool {
         let none_open = {
             let mut running = self.running.lock().await;
             running.iter_mut().all(|(_, e)| matches!(e.child.try_wait(), Ok(Some(_))))
         };
-        none_open && !self.core_download.lock().await.running
+        none_open
+            && !self.core_download.lock().await.running
+            && !self.transfer.active()
+            && Arc::strong_count(&self.installs) == 1
+    }
+
+    /// Holds a closed profile closed: no launch begins until this is dropped.
+    /// None when it is open or being opened.
+    async fn hold_closed(&self, id: &str) -> Option<Opening> {
+        let running = self.running.lock().await;
+        if running.contains_key(id) {
+            return None;
+        }
+        Opening::take(&self.opening, id)
+    }
+
+    /// Writes an extension into one closed profile; the error is "open" when
+    /// it is not closed.
+    ///
+    /// Only this profile is held, and the files are written off the runtime.
+    /// The whole batch used to run under the `running` lock, downloads
+    /// included, and `profiles.list` waits for that lock: a tester's window
+    /// lost every profile for the length of an install, 22.12.2026.
+    async fn write_extension(
+        &self,
+        id: &str,
+        work: impl FnOnce() -> anyhow::Result<crate::ext::Installed> + Send + 'static,
+    ) -> anyhow::Result<crate::ext::Installed> {
+        let held = self.hold_closed(id).await.ok_or_else(|| anyhow::anyhow!("open"))?;
+        tokio::task::spawn_blocking(move || {
+            // Here rather than in the caller, which may go away while this runs.
+            let _held = held;
+            work()
+        })
+        .await?
     }
 
     /// Notice browsers the operator closed from their own window.
@@ -902,7 +946,9 @@ impl Agent {
             }
 
             "status" => {
-                let running = self.running.lock().await;
+                // Copied out: what follows looks at the core's files, and may
+                // hash it, and the profile list waits for this lock.
+                let running: Vec<String> = self.running.lock().await.keys().cloned().collect();
                 Ok(json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     // The OS new profiles' machines come from unless a caller
@@ -936,7 +982,7 @@ impl Agent {
                     // rather than a question about where the application keeps
                     // its data on this operating system.
                     "log_file": paths::log_file().display().to_string(),
-                    "running": running.keys().collect::<Vec<_>>(),
+                    "running": running,
                     "data_dir": paths::data_dir().display().to_string(),
                 }))
             }
@@ -1201,15 +1247,18 @@ impl Agent {
 
             "extensions.install" => {
                 let id = str_param(&params, "profile_id")?;
-                let source = extension_source(&params)?;
-                // Named by id, so installing the same extension twice replaces
-                // it instead of accumulating directories that all claim the
-                // same identity.
-                let dir = paths::extensions_dir(&id).join(source.id());
-                let installed = source.install(&dir)?;
-                let mut out = serde_json::to_value(installed)?;
-                out["key_source"] = json!(source.key_source());
-                Ok(out)
+                tokio::task::spawn_blocking(move || {
+                    let source = extension_source(&params)?;
+                    // Named by id, so installing the same extension twice replaces
+                    // it instead of accumulating directories that all claim the
+                    // same identity.
+                    let dir = paths::extensions_dir(&id).join(source.id());
+                    let installed = source.install(&dir)?;
+                    let mut out = serde_json::to_value(installed)?;
+                    out["key_source"] = json!(source.key_source());
+                    Ok(out)
+                })
+                .await?
             }
 
             // Keep an extension for a template: the package or folder the
@@ -1217,13 +1266,16 @@ impl Agent {
             // batch made from the template installs the same id. Returns what
             // the template stores: `{ stash: <id>, name, version }`.
             "extensions.stash" => {
-                let source = extension_source(&params)?;
-                let dir = paths::extension_stash_dir().join(source.id());
-                let x = source.install(&dir)?;
-                Ok(json!({
-                    "stash": x.id, "name": x.name, "version": x.version,
-                    "key_source": source.key_source(),
-                }))
+                tokio::task::spawn_blocking(move || {
+                    let source = extension_source(&params)?;
+                    let dir = paths::extension_stash_dir().join(source.id());
+                    let x = source.install(&dir)?;
+                    Ok(json!({
+                        "stash": x.id, "name": x.name, "version": x.version,
+                        "key_source": source.key_source(),
+                    }))
+                })
+                .await?
             }
 
             "extensions.list" => {
@@ -1288,18 +1340,17 @@ impl Agent {
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
-                let source = extension_source(&params)?;
-                let running = self.running.lock().await;
+                let _install = Arc::clone(&self.installs);
+                // Off the runtime, as the installs below: unpacking 1200 files
+                // here left every other call unanswered for 5.5 s on Windows.
+                let source = Arc::new(tokio::task::spawn_blocking(move || extension_source(&params)).await??);
                 let mut installed = Vec::new();
                 let mut skipped = Vec::new();
                 let mut about: Option<crate::ext::Installed> = None;
                 for id in ids {
-                    if running.contains_key(&id) {
-                        skipped.push(json!({ "id": id, "reason": "open" }));
-                        continue;
-                    }
                     let dir = paths::extensions_dir(&id).join(source.id());
-                    match source.install(&dir) {
+                    let from = Arc::clone(&source);
+                    match self.write_extension(&id, move || from.install(&dir)).await {
                         Ok(x) => {
                             about.get_or_insert(x);
                             installed.push(id);
@@ -1307,11 +1358,14 @@ impl Agent {
                         Err(e) => skipped.push(json!({ "id": id, "reason": e.to_string() })),
                     }
                 }
+                let key_source = source.key_source();
+                // Dropping it deletes the unpacked copy, file by file.
+                tokio::task::spawn_blocking(move || drop(source));
                 Ok(json!({
                     "extension": about.map(|x| json!({ "id": x.id, "name": x.name, "version": x.version })),
                     "installed": installed,
                     "skipped": skipped,
-                    "key_source": source.key_source(),
+                    "key_source": key_source,
                 }))
             }
 
@@ -1347,14 +1401,15 @@ impl Agent {
                     .transpose()
                     .map_err(|e| anyhow::anyhow!("proxies: {e}"))?
                     .unwrap_or_default();
-                let running = self.running.lock().await;
+                let _install = Arc::clone(&self.installs);
                 // Route → the package fetched along it, or why it could not be.
-                let mut fetched: std::collections::HashMap<Option<String>, Result<Vec<u8>, String>> = Default::default();
+                let mut fetched: std::collections::HashMap<Option<String>, Result<Arc<Vec<u8>>, String>> = Default::default();
                 let mut installed = Vec::new();
                 let mut skipped = Vec::new();
                 let mut about: Option<crate::ext::Installed> = None;
                 for id in ids {
-                    if running.contains_key(&id) {
+                    // Before the download, to spare it; asked again when writing.
+                    if self.is_running(&id).await {
                         skipped.push(json!({ "id": id, "reason": "open" }));
                         continue;
                     }
@@ -1379,7 +1434,7 @@ impl Agent {
                     if !fetched.contains_key(&route) {
                         let got = match crate::webstore::fetch(&ext_id, route.as_deref()).await {
                             Ok(bytes) => match crate::ext::parse(&bytes) {
-                                Ok(parsed) if parsed.id == ext_id => Ok(bytes),
+                                Ok(parsed) if parsed.id == ext_id => Ok(Arc::new(bytes)),
                                 Ok(parsed) => Err(format!("id_mismatch:{}", parsed.id)),
                                 Err(e) => Err(e.to_string()),
                             },
@@ -1391,7 +1446,8 @@ impl Agent {
                         Err(reason) => skipped.push(json!({ "id": id, "reason": reason })),
                         Ok(bytes) => {
                             let dir = paths::extensions_dir(&id).join(&ext_id);
-                            match crate::ext::install(bytes, &dir) {
+                            let bytes = Arc::clone(bytes);
+                            match self.write_extension(&id, move || crate::ext::install(&bytes, &dir)).await {
                                 Ok(x) => {
                                     about.get_or_insert(x);
                                     installed.push(id);
@@ -1461,11 +1517,14 @@ impl Agent {
                 // the profile editor's "from another profile", for a persona
                 // that must not share the source's login.
                 let with_state = params.get("with_state").and_then(|v| v.as_bool()).unwrap_or(true);
-                let running = self.running.lock().await;
-                // The source's files do not change while it runs; its storage does.
-                if with_state && running.contains_key(&from) {
-                    anyhow::bail!("source_open");
-                }
+                let _install = Arc::clone(&self.installs);
+                // The source's files do not change while it runs; its storage
+                // does, so it is held closed until the last copy is made.
+                let _source = if with_state {
+                    Some(self.hold_closed(&from).await.ok_or_else(|| anyhow::anyhow!("source_open"))?)
+                } else {
+                    None
+                };
                 let source = paths::profile_dir(&from);
                 let mut installed = Vec::new();
                 let mut skipped = Vec::new();
@@ -1478,7 +1537,7 @@ impl Agent {
                         skipped.push(json!({ "id": id, "reason": "not a profile id" }));
                         continue;
                     }
-                    if running.contains_key(&id) {
+                    if self.is_running(&id).await {
                         skipped.push(json!({ "id": id, "reason": "open" }));
                         continue;
                     }
@@ -1493,16 +1552,23 @@ impl Agent {
                             }
                         }
                     };
-                    match crate::ext::copy(&source, &paths::profile_dir(&id), &ext_id, with_state) {
-                        Ok(x) => {
+                    let (src, target, ext) = (source.clone(), id.clone(), ext_id.clone());
+                    let copied = self
+                        .write_extension(&id, move || {
+                            let x = crate::ext::copy(&src, &paths::profile_dir(&target), &ext, with_state)?;
                             // An existing marker already names the version this
                             // copy grew from; replacing it would forget a session
                             // that never reached the server.
                             if let Some(v) = team_held.filter(|_| with_state) {
-                                if crate::unsynced::base(&id).is_none() {
-                                    crate::unsynced::mark(&id, v);
+                                if crate::unsynced::base(&target).is_none() {
+                                    crate::unsynced::mark(&target, v);
                                 }
                             }
+                            Ok(x)
+                        })
+                        .await;
+                    match copied {
+                        Ok(x) => {
                             about.get_or_insert(x);
                             installed.push(id);
                         }
@@ -2651,13 +2717,43 @@ impl Agent {
                     }
                 }
 
+                let _bar = self.transfer.begin()?;
                 let core_for = |p: &Profile| self.export_core(p);
                 let bytes = Box::pin(crate::transfer::export_project(
-                    &self.store, &id, &dest, &passphrase, with_data, paths::profile_dir, &core_for,
+                    &self.store, &id, &dest, &passphrase, with_data, paths::profile_dir, &core_for, &self.transfer,
                 ))
                 .await?;
                 Ok(json!({ "path": dest.display().to_string(), "bytes": bytes }))
             }
+
+            // The profiles ticked in the list, into one file.
+            "profiles.export" => {
+                let ids: Vec<String> = serde_json::from_value(params.get("ids").cloned().unwrap_or_default())
+                    .map_err(|_| anyhow::anyhow!("ids is a list of profile ids"))?;
+                let dest = crate::transfer::user_file_path(&str_param(&params, "path")?)?;
+                let passphrase = str_param(&params, "passphrase")?;
+                let with_data = params.get("with_data").and_then(|v| v.as_bool()).unwrap_or(true);
+                {
+                    let running = self.running.lock().await;
+                    if ids.iter().any(|id| running.contains_key(id)) {
+                        anyhow::bail!(
+                            "close the chosen profiles first — a browser writes its cookies on \
+                             its own schedule, and copying them while it runs produces a profile \
+                             that restores logged out"
+                        );
+                    }
+                }
+                let _bar = self.transfer.begin()?;
+                let core_for = |p: &Profile| self.export_core(p);
+                let bytes = Box::pin(crate::transfer::export_selected(
+                    &self.store, &ids, &dest, &passphrase, with_data, paths::profile_dir, &core_for, &self.transfer,
+                ))
+                .await?;
+                Ok(json!({ "path": dest.display().to_string(), "bytes": bytes }))
+            }
+
+            // How far the export or import has got; null when none runs.
+            "projects.progress" => Ok(json!({ "percent": self.transfer.percent() })),
 
             // Every project at once, one file each, into a folder: the backup
             // before an update or a move (transfer::export_all says why a
@@ -2676,9 +2772,10 @@ impl Agent {
                          restores logged out"
                     );
                 }
+                let _bar = self.transfer.begin()?;
                 let core_for = |p: &Profile| self.export_core(p);
                 let files = Box::pin(crate::transfer::export_all(
-                    &self.store, &dir, &passphrase, with_data, paths::profile_dir, &core_for,
+                    &self.store, &dir, &passphrase, with_data, paths::profile_dir, &core_for, &self.transfer,
                 ))
                 .await?;
                 Ok(json!({
@@ -2695,9 +2792,10 @@ impl Agent {
             "projects.import" => {
                 let src = crate::transfer::user_file_path(&str_param(&params, "path")?)?;
                 let passphrase = str_param(&params, "passphrase")?;
+                let _bar = self.transfer.begin()?;
                 if src.is_dir() {
                     let got = crate::transfer::import_dir(
-                        &self.store, &src, &passphrase, paths::profile_dir,
+                        &self.store, &src, &passphrase, paths::profile_dir, &self.transfer,
                     )
                     .await?;
                     return Ok(json!({
@@ -2707,7 +2805,7 @@ impl Agent {
                     }));
                 }
                 let (project_id, count) = crate::transfer::import_project(
-                    &self.store, &src, &passphrase, paths::profile_dir,
+                    &self.store, &src, &passphrase, paths::profile_dir, &self.transfer,
                 )
                 .await?;
                 Ok(json!({ "project_id": project_id, "projects": 1, "profiles": count }))
@@ -3268,8 +3366,16 @@ impl Agent {
                 None => false,
             };
             // The same sentence: to whoever clicked twice, it is open.
-            let opening = Opening::take(&self.opening, profile_id)
-                .ok_or_else(|| anyhow::anyhow!("this profile is already open"))?;
+            let opening = Opening::take(&self.opening, profile_id).ok_or_else(|| {
+                if Arc::strong_count(&self.installs) > 1 {
+                    anyhow::anyhow!(
+                        "this profile is already open, or an extension is being added to it; \
+                         try again in a moment"
+                    )
+                } else {
+                    anyhow::anyhow!("this profile is already open")
+                }
+            })?;
             (closed_unseen, opening)
         };
         // Closed from its own window and not yet reaped. The whole teardown,
@@ -4714,6 +4820,59 @@ mod exit_check_tests {
 
 #[cfg(test)]
 mod double_launch_tests {
+    /// An install held the `running` lock from its first download to its last
+    /// file, and `profiles.list` takes the same lock: the window's list timed
+    /// out after thirty seconds, a tester saw "the agent did not answer" and no
+    /// profiles at all (22.12.2026). Here the download hangs on a proxy that
+    /// accepts and never answers, and the list is asked for meanwhile.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_install_in_flight_does_not_hold_up_the_list() {
+        let _guard = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("fury-install-list-{}", std::process::id()));
+        std::fs::remove_dir_all(&home).ok();
+        // SAFETY: the mutex above is what makes this single-threaded.
+        unsafe { std::env::set_var("FURY_HOME", &home) };
+        let agent = super::Agent::new().await.expect("an agent in a scratch home");
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let hold = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Ok((s, _)) = silent.accept().await {
+                kept.push(s);
+            }
+        });
+        let id = uuid::Uuid::now_v7().to_string();
+        let mut install = Box::pin(agent.dispatch(
+            "extensions.install_from_store",
+            serde_json::json!({
+                "ext_id": "a".repeat(32), "profile_ids": [id.clone()],
+                "proxies": { id: {
+                    "id": "px", "name": "px", "kind": "socks5", "host": "127.0.0.1", "port": port,
+                    "username": null, "password": null, "last_country": null, "last_ip": null,
+                    "last_timezone": null, "last_location": null, "rotate_url": null, "checker_url": null
+                } },
+            }),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(700), &mut install).await.is_err(),
+            "the install should still be waiting on the silent proxy"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), agent.dispatch("profiles.list", serde_json::json!({})))
+            .await
+            .expect("the list must answer while an install is under way")
+            .unwrap();
+        // What the window asks before it draws anything.
+        tokio::time::timeout(std::time::Duration::from_secs(2), agent.dispatch("status", serde_json::json!({})))
+            .await
+            .expect("status must answer while an install is under way")
+            .unwrap();
+        assert!(!agent.idle().await, "a shell that quits must not end the install");
+        drop(install);
+        hold.abort();
+        std::fs::remove_dir_all(&home).ok();
+    }
+
     /// A second launch of a profile whose first launch has not finished is
     /// refused, not run beside it.
     ///

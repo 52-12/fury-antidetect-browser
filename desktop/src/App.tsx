@@ -86,6 +86,9 @@ export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [active, setActive] = useState<Project | null>(null);
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  // False until a list has arrived: "none yet" and "not known yet" are both an
+  // empty array, and only the first may be told to the operator as a fact.
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
   // For the row verdicts (consistency.ts): which personas exist, and which
   // exit each proxy was last seen coming out of. Both are cheap lists the
   // agent already keeps; refreshed with the rows.
@@ -290,6 +293,10 @@ export function App() {
   }, [shell?.agent_ready]);
   const [view, setView] = useState<View>("profiles");
   const [openOnly, setOpenOnly] = useState(false);
+  /** An export or import is running (see `transfer`). */
+  const transferring = useRef(false);
+  /** How far it has got, 0-100; null when none runs or it has not said. */
+  const [transferPct, setTransferPct] = useState<number | null>(null);
   /** A line of information at the top of the window, and — when it is about a
    *  launch — which profile it is about.
    *
@@ -385,6 +392,7 @@ export function App() {
   const refreshProfiles = useCallback(async (scope?: string | null) => {
     if (!ready) {
       setProfiles([]);
+      setProfilesLoaded(false);
       return;
     }
     try {
@@ -414,6 +422,9 @@ export function App() {
         api.shell(),
       ]);
       setProfiles(rows);
+      setProfilesLoaded(true);
+      // It answered: the notice that it had not is over.
+      setError((cur) => (cur === t("err.agentSilent") || cur === t("err.serverLink") ? null : cur));
       setProjects(list);
       setShell(current);
       // Not awaited with the rows: a failure here costs the verdicts, not
@@ -778,6 +789,42 @@ export function App() {
 
   // Lives here rather than in Settings because it needs the active project, the
   // ask() dialog and the notice bar — all of which belong to this screen.
+  //
+  // One at a time, and said while it runs: it can take minutes, and a window
+  // that shows nothing gets the button pressed again or Fury restarted, which
+  // ends the export.
+  const transfer = async (work: () => Promise<string>) => {
+          if (transferring.current) return;
+          transferring.current = true;
+          setError(null);
+          setNotice({ text: t("ex.working"), forProfile: null });
+          setTransferPct(0);
+          const poll = setInterval(() => {
+            api.transferProgress().then(
+              // Only while it runs: an answer that arrives after the end must
+              // not bring the bar back, and it never goes backwards.
+              (r) => {
+                if (transferring.current && r.percent !== null) {
+                  const now = r.percent;
+                  setTransferPct((was) => Math.max(was ?? 0, now));
+                }
+              },
+              () => {},
+            );
+          }, 700);
+          try {
+            const text = await work();
+            setNotice({ text, forProfile: null });
+          } catch (e) {
+            setNotice(null);
+            setError(say(e));
+          } finally {
+            transferring.current = false;
+            clearInterval(poll);
+            setTransferPct(null);
+          }
+  };
+
   const exportProject = async () => {
           if (!active) return;
           // The whole path, not a bare name: a bare name used to land in the
@@ -800,15 +847,40 @@ export function App() {
             confirmLabel: t("nav.export"),
           });
           if (!pass) return;
-          try {
+          await transfer(async () => {
             const r = await api.exportProject(active.id, path, pass);
-            setNotice({
-              text: t("ex.done", { kb: Math.round(r.bytes / 1024), path: r.path }),
-              forProfile: null,
-            });
-          } catch (e) {
-            setError(say(e));
-          }
+            return t("ex.done", { kb: Math.round(r.bytes / 1024), path: r.path });
+          });
+  };
+
+  // The profiles ticked in the list, into one file the ordinary import opens.
+  const exportChosen = async (list: Profile[]) => {
+          const stem = list.length === 1 ? list[0].name : `${list.length}-profiles`;
+          // Letters of any script are kept: a Cyrillic name is a name.
+          const file = `${stem.replace(/[^\p{L}\p{N}._-]+/gu, "-").replace(/^[-.]+|[-.]+$/g, "") || "profiles"}.fury`;
+          const where = await api.exportDir().catch(() => null);
+          // The button's words without its "…": this is the dialog it promised.
+          const title = t("bar.exportSelected", { n: list.length }).replace(/\s*…$/, "");
+          const path = await ask({
+            title,
+            detail: t("ex.exportDetail"),
+            placeholder: t("ex.path"),
+            initial: where?.dir ? `${where.dir}${where.sep}${file}` : file,
+            confirmLabel: title,
+          });
+          if (!path) return;
+          const pass = await ask({
+            title: t("ex.passphrase"),
+            detail: t("ex.exportDetail"),
+            placeholder: t("ex.passphrase"),
+            confirmLabel: title,
+          });
+          if (!pass) return;
+          await transfer(async () => {
+            const r = await api.exportProfiles(list.map((p) => p.id), path, pass);
+            setSelected(new Set());
+            return t("ex.done", { kb: Math.round(r.bytes / 1024), path: r.path });
+          });
   };
 
   // Every project at once, for a backup before an update or a move. A folder
@@ -832,20 +904,15 @@ export function App() {
             confirmLabel: t("ex.exportAllConfirm"),
           });
           if (!pass) return;
-          try {
+          await transfer(async () => {
             const r = await api.exportAllProjects(path, pass);
-            setNotice({
-              text: t("ex.doneAll", {
+            return t("ex.doneAll", {
                 projects: r.projects,
                 profiles: r.profiles,
                 mb: Math.max(1, Math.round(r.bytes / 1048576)),
                 path: r.path,
-              }),
-              forProfile: null,
-            });
-          } catch (e) {
-            setError(say(e));
-          }
+              });
+          });
   };
 
   const importProject = async () => {
@@ -862,18 +929,13 @@ export function App() {
             confirmLabel: t("nav.import"),
           });
           if (!pass) return;
-          try {
+          await transfer(async () => {
             const r = await api.importProject(path, pass);
-            setNotice({
-              text: r.projects > 1
-                ? t("ex.importedAll", { projects: r.projects, n: r.profiles })
-                : t("ex.imported", { n: r.profiles }),
-              forProfile: null,
-            });
             await load();
-          } catch (e) {
-            setError(say(e));
-          }
+            return r.projects > 1
+                ? t("ex.importedAll", { projects: r.projects, n: r.profiles })
+                : t("ex.imported", { n: r.profiles });
+          });
   };
 
   // Read once per render rather than reached for in three places in the JSX.
@@ -1035,7 +1097,7 @@ export function App() {
                     ? t("nav.sharedWithMe")
                     : (active?.name ?? t("nav.profiles"))}
           </h1>
-          {view === "profiles" && (
+          {view === "profiles" && profilesLoaded && (
             <span className="muted">{t("app.profileCount", { n: profiles.length })}</span>
           )}
           {view === "sharedWithMe" && (
@@ -1438,10 +1500,22 @@ export function App() {
 
         {notice && (
           <div className="notice infoBar" role="status">
-            {notice.text}
-            <button className="ghost" onClick={() => setNotice(null)}>
-              {t("app.dismiss")}
-            </button>
+            {transferPct === null ? (
+              <>
+                {notice.text}
+                <button className="ghost" onClick={() => setNotice(null)}>
+                  {t("app.dismiss")}
+                </button>
+              </>
+            ) : (
+              <div style={{ flex: 1 }}>
+                <div className="row">
+                  <span style={{ flex: 1 }}>{notice.text}</span>
+                  <strong style={{ fontVariantNumeric: "tabular-nums" }}>{transferPct}%</strong>
+                </div>
+                <progress value={transferPct} max={100} style={{ width: "100%", marginTop: "var(--s-1)" }} />
+              </div>
+            )}
           </div>
         )}
 
@@ -1879,6 +1953,17 @@ export function App() {
                     </button>
                   </>
                 )}
+                {/* Only this machine's: a team profile is handed over by the
+                    server, and a file of it would outlive any access. */}
+                {chosen.every((p) => p.origin === "local") && (
+                  <button
+                    disabled={busy || transferPct !== null || closable.length > 0}
+                    title={closable.length > 0 ? t("ex.closeFirst") : undefined}
+                    onClick={() => void exportChosen(chosen)}
+                  >
+                    {t("bar.exportSelected", { n: chosen.length })}
+                  </button>
+                )}
                 <button
                   className="danger bulkDelete"
                   title={closable.length > 0 ? t("row.closeFirst") : undefined}
@@ -1931,7 +2016,7 @@ export function App() {
             }}
           />
         )}
-        {view === "extensions" && <ExtensionsView profiles={profiles} />}
+        {view === "extensions" && <ExtensionsView profiles={profiles} loaded={profilesLoaded} />}
         {view === "bookmarks" && <BookmarksView profiles={profiles} />}
         {view === "automations" && <AutomationsView profiles={profiles} initialProfileIds={automationTargetProfiles} />}
         {view === "assistants" && <AssistantsView />}
@@ -1967,6 +2052,7 @@ export function App() {
             ) : (
               <ProfileTable
                 profiles={shared}
+                loaded
                 showProject
                 selected={new Set()}
                 onToggle={() => {}}
@@ -1987,6 +2073,7 @@ export function App() {
           <div className="tableWrap">
             <ProfileTable
               profiles={shown}
+              loaded={profilesLoaded}
               showProject={active === null}
               selected={selected}
               onToggle={toggle}

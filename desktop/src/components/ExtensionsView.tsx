@@ -2,7 +2,7 @@
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
 import { IconButton } from "./Icon";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CatalogueEntry, type ExtensionEverywhere, type ExtensionPackage, type KeySource, type Profile, type StoreInstallResult } from "../api";
 import { useI18n } from "../i18n";
 import { keyNote, PackageButtons, packageError, skipReason } from "./ExtensionPackage";
@@ -30,7 +30,7 @@ type Pick =
 
 const ID_IN_TEXT = /[a-p]{32}/;
 
-export function ExtensionsView({ profiles }: { profiles: Profile[] }) {
+export function ExtensionsView({ profiles, loaded }: { profiles: Profile[]; loaded: boolean }) {
   const { t, say, resolved } = useI18n();
   const [rows, setRows] = useState<ExtensionEverywhere[] | null>(null);
   const [catalogue, setCatalogue] = useState<CatalogueEntry[]>([]);
@@ -48,8 +48,24 @@ export function ExtensionsView({ profiles }: { profiles: Profile[] }) {
   const eligible = profiles.filter((p) => p.origin === "local" || p.permissions.includes("edit_profile"));
   const isTeam = (id: string) => profiles.find((p) => p.id === id)?.origin === "team";
   const [targets, setTargets] = useState<Set<string>>(() => new Set(eligible.map((p) => p.id)));
+  // Opened before the list had arrived: the ticks start once it does.
+  const ticked = useRef(loaded);
+  useEffect(() => {
+    if (!loaded || ticked.current) return;
+    ticked.current = true;
+    setTargets(new Set(eligible.map((p) => p.id)));
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded]);
   const [picking, setPicking] = useState<Pick | null>(null);
   const [byId, setById] = useState("");
+  // The picker and what an install answered are at the top; the button that
+  // brought them may be a screen or two below.
+  const top = useRef<HTMLDivElement>(null);
+  const pickKey = picking && `${picking.mode}:${"id" in picking ? picking.id : ""}`;
+  useEffect(() => {
+    if (pickKey || note || error) top.current?.scrollTo({ top: 0 });
+  }, [pickKey, note, error]);
 
   const load = useCallback(async () => {
     try {
@@ -168,7 +184,11 @@ export function ExtensionsView({ profiles }: { profiles: Profile[] }) {
     }
   };
 
-  const nameOf = (id: string) => profiles.find((p) => p.id === id)?.name ?? id;
+  // The agent names the carriers itself, for when the window's list is not here.
+  const nameOf = (id: string) =>
+    profiles.find((p) => p.id === id)?.name ??
+    rows?.flatMap((x) => x.profiles).find((p) => p.id === id)?.name ??
+    id;
   const carriers = (extId: string) => rows?.find((x) => x.id === extId)?.profiles.length ?? 0;
   const targetsWithoutProxy = [...targets].filter((id) => {
     const p = profiles.find((x) => x.id === id);
@@ -177,7 +197,7 @@ export function ExtensionsView({ profiles }: { profiles: Profile[] }) {
   const pastedId = byId.match(ID_IN_TEXT)?.[0] ?? null;
 
   return (
-    <>
+    <div className="extView" ref={top}>
       <div className="toolbar">
         <button
           className="primary"
@@ -209,7 +229,7 @@ export function ExtensionsView({ profiles }: { profiles: Profile[] }) {
           <p style={{ margin: "0 0 var(--s-2)" }}>
             {t("exv.pickTargets", { n: picking.mode === "copy" ? [...targets].filter((x) => x !== picking.from).length : targets.size })}
           </p>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "var(--s-2) var(--s-4)", marginBottom: "var(--s-3)" }}>
+          <div className="extTargets">
             {eligible.filter((p) => picking.mode !== "copy" || p.id !== picking.from).map((p) => (
               <label key={p.id} className="row">
                 <input
@@ -273,7 +293,7 @@ export function ExtensionsView({ profiles }: { profiles: Profile[] }) {
         </div>
       )}
 
-      {eligible.length === 0 && <div className="notice">{t("exv.noTargets")}</div>}
+      {loaded && eligible.length === 0 && <div className="notice">{t("exv.noTargets")}</div>}
       {note && <div className="notice">{note}</div>}
       {error && <div className="notice warnBar">{error}</div>}
 
@@ -423,6 +443,6 @@ export function ExtensionsView({ profiles }: { profiles: Profile[] }) {
           </table>
         )}
       </div>
-    </>
+    </div>
   );
 }

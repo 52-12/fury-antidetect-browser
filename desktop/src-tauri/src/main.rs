@@ -103,6 +103,7 @@ fn main() {
                 locks: Default::default(),
                 org_key: Default::default(),
                 recovery: Default::default(),
+                last_local: Default::default(),
             });
             // Team profiles for an AI assistant; answers only while the
             // person has allowed it. See broker.rs.
@@ -270,6 +271,8 @@ fn main() {
             commands::vendor_profile,
             commands::delete_profile,
             commands::export_project,
+            commands::export_profiles,
+            commands::transfer_progress,
             commands::export_all_projects,
             commands::export_dir,
             commands::import_project,

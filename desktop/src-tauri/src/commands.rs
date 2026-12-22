@@ -59,6 +59,10 @@ pub struct AppState {
     /// attempt through. The attempt's handle is also in settings, so a 24-hour
     /// wait survives a restart; the code never is.
     pub recovery: Mutex<Option<Recovering>>,
+
+    /// This machine's profiles as the agent last listed them, shown beside a
+    /// server's when the agent does not answer. See `profiles`.
+    pub last_local: Mutex<Vec<UiProfile>>,
 }
 
 pub struct Recovering {
@@ -92,6 +96,10 @@ impl From<crate::agent::AgentError> for ApiErr {
                 "err.agentDown",
                 "The local agent is not running. Nothing can be launched without it.",
             ),
+            crate::agent::AgentError::Silent => ApiErr::coded(
+                "err.agentSilent",
+                "The local agent is busy and did not answer in time. Nothing is lost; the list comes back once it answers.",
+            ),
             // A refusal the agent gave a name to keeps it, so the window can
             // say it in the operator's language instead of passing on an
             // English sentence written in Rust.
@@ -116,6 +124,19 @@ impl ApiErr {
     pub(crate) fn coded(code: &'static str, message: impl Into<String>) -> Self {
         Self { code: Some(code.to_string()), ..Self::local(message) }
     }
+}
+
+/// No answer from the team server, or one that broke off. It used to be shown
+/// as reqwest wrote it, "error sending request for url (...)" (22.12.2026).
+fn server_link(base: &str) -> ApiErr {
+    ApiErr::coded(
+        "err.serverLink",
+        format!(
+            "The connection to the team server {base} does not work or keeps breaking off. Check the internet \
+             connection and the server address. If other sites open, the network may be limiting this server: \
+             try a VPN for the whole computer."
+        ),
+    )
 }
 
 type R<T> = Result<T, ApiErr>;
@@ -227,15 +248,19 @@ impl AppState {
         }
 
         let res = req.send().await.map_err(|e| {
-            ApiErr::local(if e.is_connect() || e.is_timeout() {
-                format!("Cannot reach {base}. Check the address and your network.")
-            } else {
-                format!("Request failed: {e}")
-            })
+            // Without the address: it can carry an e-mail or an invitation code.
+            tracing::warn!(error = %e.without_url(), "a request to the team server failed");
+            server_link(&base)
         })?;
 
         let status = res.status();
-        let text = res.text().await.unwrap_or_default();
+        // An answer cut off partway is a broken connection, not an empty
+        // answer. A refusal keeps its status either way.
+        let text = match res.text().await {
+            Ok(t) => t,
+            Err(_) if status.is_success() => return Err(server_link(&base)),
+            Err(_) => String::new(),
+        };
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
 
         if !status.is_success() {
@@ -481,7 +506,7 @@ pub async fn shell_state(state: State<'_, AppState>) -> Result<Shell, ApiErr> {
     let mut core_outdated = None;
     let mut core_stale = None;
     let (core_ready, core_problem) = if agent_ready {
-        match crate::agent::call::<serde_json::Value>("status", serde_json::json!({})).await {
+        match crate::agent::status_for_window().await {
             Ok(v) => (
                 {
                     // Carried through untouched. The shell decides what to draw
@@ -1478,7 +1503,7 @@ pub struct UiProject {
     pub profile_count: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct UiProxy {
     pub id: String,
     pub name: String,
@@ -1497,7 +1522,7 @@ pub struct UiProxy {
     pub last_timezone: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct UiProfile {
     pub id: String,
     pub project_id: Option<String>,
@@ -1837,14 +1862,20 @@ pub async fn profiles(
     // server's project and nothing else, because a local profile is in no
     // server project and putting it there would be a lie about where it lives.
     //
-    // A failure here is deliberately not fatal: an agent that is not answering
-    // should cost the local rows, not the whole list. Losing the server's
-    // profiles because the local half stumbled would be a worse trade than the
-    // one this function exists to make.
+    // A failure here is deliberately not fatal: losing the server's profiles
+    // because the local half stumbled would be a worse trade than the one this
+    // function exists to make. Nor does it cost the local rows: dropped
+    // without a word, they read as deleted. The last list stands in.
     if project_id.is_none() {
         match local_profiles().await {
-            Ok(mut mine) => rows.append(&mut mine),
-            Err(e) => tracing::warn!("local profiles unavailable, showing the server's only: {e:?}"),
+            Ok(mine) => {
+                *state.last_local.lock().unwrap() = mine.clone();
+                rows.extend(mine);
+            }
+            Err(e) => {
+                tracing::warn!("local profiles unavailable, showing the last list of them: {e:?}");
+                rows.extend(state.last_local.lock().unwrap().iter().cloned());
+            }
         }
     }
     Ok(rows)
@@ -3294,6 +3325,26 @@ pub async fn export_project(
         serde_json::json!({ "id": id, "path": path, "passphrase": passphrase, "with_data": with_data }),
     )
     .await?)
+}
+
+/// The profiles ticked in the list, into one file.
+#[tauri::command]
+pub async fn export_profiles(
+    ids: Vec<String>,
+    path: String,
+    passphrase: String,
+) -> R<serde_json::Value> {
+    Ok(crate::agent::call(
+        "profiles.export",
+        serde_json::json!({ "ids": ids, "path": path, "passphrase": passphrase }),
+    )
+    .await?)
+}
+
+/// How far the export or import that is running has got.
+#[tauri::command]
+pub async fn transfer_progress() -> R<serde_json::Value> {
+    Ok(crate::agent::call("projects.progress", serde_json::json!({})).await?)
 }
 
 /// Every project into a folder, one file each, under one passphrase.
