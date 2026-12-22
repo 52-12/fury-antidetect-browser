@@ -119,6 +119,16 @@ futures-util = { version = "0.3.33", default-features = false, features = ["sink
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10.4"
 
+[target.'cfg(windows)'.dependencies]
+# The host-persona limit (personas.rs) reads this machine's real adapter name
+# through DXGI. The crate is already in the workspace lock through the desktop
+# shell, so this adds features, not a new download.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
 [dev-dependencies]
 # `start_paused`, for the relay's handshake timeout. The bound is eight seconds
 # and a test suite should not spend them waiting for a socket that will never
