@@ -389,10 +389,12 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
     args.push(format!("--disable-features={}", DISABLED_FEATURES.join(",")));
 
     // CDP is full cookie access, so it is gated by export_cookies upstream of here.
+    // No --remote-allow-origins=*: the agent's own websocket client sends no Origin
+    // header and connects fine, while a web page that finds this loopback port
+    // cannot open the DevTools socket without the wildcard.
     match spec.debug_port {
         Some(p) if !spec.restrictions.deny_cdp => {
             args.push(format!("--remote-debugging-port={p}"));
-            args.push("--remote-allow-origins=*".to_string());
         }
         _ => {}
     }
