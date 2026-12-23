@@ -1953,8 +1953,14 @@ pub async fn launch(
     origin: Option<String>,
 ) -> R<serde_json::Value> {
     if local_for(&state, origin.as_deref()) {
+        // The Open button asks for the automation port, so a profile started by
+        // hand from the window can be read and driven with the page tools
+        // without closing and relaunching it. The page tools themselves keep
+        // Runtime.enable off and run in an isolated world, so this adds no
+        // tell to the page; the port is loopback-only. Team launches keep the
+        // team's restrictions (take_and_launch below decides from them).
         let out: serde_json::Value =
-            crate::agent::call("profile.launch", serde_json::json!({ "id": profile_id })).await?;
+            crate::agent::call("profile.launch", serde_json::json!({ "id": profile_id, "cdp": true })).await?;
         return Ok(serde_json::json!({ "launched": true, "pid": out.get("pid") }));
     }
 
