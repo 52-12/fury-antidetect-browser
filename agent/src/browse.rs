@@ -394,40 +394,134 @@ struct Page {
     target: String,
 }
 
+/// Which attached tab to drive, given for each whether it is the visible
+/// (active) tab of its window and whether that window has the keyboard focus;
+/// `None` where the tab could not say. The visible tab of the focused window
+/// wins, then the first visible tab, then the first tab (a minimised window
+/// hides them all), else none at all.
+fn pick_tab(facts: &[Option<(bool, bool)>]) -> Option<usize> {
+    let visible = |f: &Option<(bool, bool)>| matches!(f, Some((true, _)));
+    let focused = |f: &Option<(bool, bool)>| matches!(f, Some((true, true)));
+    if let Some(i) = facts.iter().position(focused) {
+        return Some(i);
+    }
+    if let Some(i) = facts.iter().position(visible) {
+        return Some(i);
+    }
+    if facts.is_empty() {
+        None
+    } else {
+        Some(0)
+    }
+}
+
+/// Whether the attached tab is the visible one in its window and whether that
+/// window has the focus, asked in a world of its own.
+async fn tab_visibility(cdp: &mut Cdp, session: &str) -> anyhow::Result<(bool, bool)> {
+    let tree = timed(cdp, Some(session), "Page.getFrameTree", json!({})).await?;
+    let frame = tree
+        .pointer("/frameTree/frame/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("the tab has no main frame"))?;
+    let world = timed(
+        cdp,
+        Some(session),
+        "Page.createIsolatedWorld",
+        json!({ "frameId": frame, "worldName": "fury", "grantUniveralAccess": false }),
+    )
+    .await?;
+    let context = world
+        .get("executionContextId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow::anyhow!("the tab refused a script context"))?;
+    let r = timed(
+        cdp,
+        Some(session),
+        "Runtime.evaluate",
+        json!({
+            "expression": "({ visible: document.visibilityState === 'visible', focused: document.hasFocus() })",
+            "contextId": context,
+            "returnByValue": true,
+        }),
+    )
+    .await?;
+    let value = r.pointer("/result/value").cloned().unwrap_or(Value::Null);
+    Ok((
+        value.get("visible").and_then(Value::as_bool).unwrap_or(false),
+        value.get("focused").and_then(Value::as_bool).unwrap_or(false),
+    ))
+}
+
 impl Page {
-    /// The tab the person is looking at: the first page target, which is the
-    /// one Chrome lists as most recently active.
+    /// The tab the person is looking at.
+    ///
+    /// Target.getTargets does not list tabs in the order they are shown or were
+    /// last used: with several tabs open the first target listed can be a
+    /// background tab while another is the one in front, so every page tool
+    /// read, clicked on and screenshotted the wrong tab — and the screenshot's
+    /// activateTarget switched the window back to it. What tells tabs apart is
+    /// what each page itself knows: the active tab of a window reports
+    /// document.visibilityState "visible" and every other tab "hidden"; among
+    /// several visible tabs (one per window) the focused window's is the one
+    /// that also has document.hasFocus(). Each candidate is attached and asked
+    /// in a world of its own, as everywhere here. With no visible tab (a
+    /// minimised window) the first page target is kept, as before.
     async fn attach(ws: &str) -> anyhow::Result<Self> {
         let mut cdp = Cdp::connect(ws).await?;
         let targets = timed(&mut cdp, None, "Target.getTargets", json!({})).await?;
-        let target = targets
+        let candidates: Vec<String> = targets
             .get("targetInfos")
             .and_then(Value::as_array)
-            .and_then(|a| {
-                a.iter().find(|t| {
-                    t.get("type").and_then(Value::as_str) == Some("page")
-                        && !t
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .starts_with("devtools://")
-                })
+            .map(|a| {
+                a.iter()
+                    .filter(|t| {
+                        t.get("type").and_then(Value::as_str) == Some("page")
+                            && !t
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .starts_with("devtools://")
+                    })
+                    .filter_map(|t| t.get("targetId").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
             })
-            .and_then(|t| t.get("targetId").and_then(Value::as_str))
-            .ok_or_else(|| anyhow::anyhow!("the browser has no tab open"))?
-            .to_string();
-        let attached = timed(
-            &mut cdp,
-            None,
-            "Target.attachToTarget",
-            json!({ "targetId": target, "flatten": true }),
-        )
-        .await?;
-        let session = attached
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("attaching to the tab gave no session"))?
-            .to_string();
+            .unwrap_or_default();
+        let mut attached: Vec<(String, String)> = Vec::new();
+        for target in candidates {
+            match timed(
+                &mut cdp,
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target, "flatten": true }),
+            )
+            .await
+            {
+                Ok(reply) => {
+                    if let Some(session) = reply.get("sessionId").and_then(Value::as_str) {
+                        attached.push((target, session.to_string()));
+                    }
+                }
+                Err(e) => tracing::debug!(
+                    error = format!("{e:#}"),
+                    "could not attach to a tab to ask whether it is the visible one"
+                ),
+            }
+        }
+        let mut facts: Vec<Option<(bool, bool)>> = Vec::with_capacity(attached.len());
+        for (_, session) in &attached {
+            facts.push(tab_visibility(&mut cdp, session).await.ok());
+        }
+        let chosen = pick_tab(&facts).ok_or_else(|| anyhow::anyhow!("the browser has no tab open"))?;
+        for (i, (_, session)) in attached.iter().enumerate() {
+            if i != chosen {
+                let _ = timed(&mut cdp, None, "Target.detachFromTarget", json!({ "sessionId": session })).await;
+            }
+        }
+        let (target, session) = attached
+            .into_iter()
+            .nth(chosen)
+            .ok_or_else(|| anyhow::anyhow!("the browser has no tab open"))?;
         Ok(Self { cdp, session, target })
     }
 
@@ -1032,7 +1126,7 @@ async fn timed(cdp: &mut Cdp, session: Option<&str>, method: &str, params: Value
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_upload, normalise, png_width, point, Chord};
+    use super::{allowed_upload, normalise, pick_tab, png_width, point, Chord};
     use serde_json::json;
 
     #[test]
@@ -1093,6 +1187,21 @@ mod tests {
         assert_eq!(point(&json!({ "element": 3 })).unwrap(), None);
         assert!(point(&json!({ "x": 10 })).is_err());
         assert!(point(&json!({ "x": -1, "y": 5 })).is_err());
+    }
+
+    #[test]
+    fn the_tab_a_person_is_looking_at_is_the_visible_one_not_the_first_listed() {
+        // Several tabs open, one in front: Target.getTargets need not list the
+        // tab in front first. Visibility is what tells them apart.
+        let facts = [Some((false, false)), Some((false, false)), Some((true, false)), Some((false, false))];
+        assert_eq!(pick_tab(&facts), Some(2));
+        // Two windows: the focused window's tab wins over an earlier visible one.
+        assert_eq!(pick_tab(&[Some((true, false)), Some((true, true))]), Some(1));
+        // A minimised window hides every tab: the first listed, as before.
+        assert_eq!(pick_tab(&[Some((false, false)), Some((false, false))]), Some(0));
+        // A tab that could not answer is not visible.
+        assert_eq!(pick_tab(&[None, Some((true, false))]), Some(1));
+        assert_eq!(pick_tab(&[]), None);
     }
 
     #[test]
