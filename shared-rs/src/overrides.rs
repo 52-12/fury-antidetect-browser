@@ -61,6 +61,23 @@ pub struct MachineOverrides {
     /// Additional host-installed families to hide, beyond the persona's list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fonts_hidden: Option<Vec<String>>,
+    /// Where this profile's WebRTC UDP goes. `None` keeps the default:
+    /// stock-looking host/srflx candidates carrying the exit address with no
+    /// UDP sockets behind them (patches 0070/0071). `Relay` opens real P2P
+    /// UDP sockets over the launch's relay instead (patches 0200/0201), so
+    /// STUN, TURN and media leave through the profile's proxy exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webrtc_udp: Option<WebRtcUdp>,
+}
+
+/// How a profile's WebRTC UDP is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebRtcUdp {
+    /// Announce candidates from the exit address; send no UDP.
+    Synthetic,
+    /// Relay UDP through the profile's proxy over SOCKS5 UDP ASSOCIATE.
+    Relay,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -291,6 +308,15 @@ impl MachineOverrides {
                 }
             }
             config["fontsHidden"] = serde_json::json!(names);
+        }
+        if self.webrtc_udp == Some(WebRtcUdp::Relay) {
+            if let Some(webrtc) = config.get_mut("webrtc").and_then(|w| w.as_object_mut()) {
+                // `default` makes the core build a real UDP port; the launch
+                // adds `udpRelayPort` so that port travels through the relay.
+                webrtc.insert("ipHandlingPolicy".into(), serde_json::json!("default"));
+                webrtc.remove("publicIp");
+                webrtc.remove("hostName");
+            }
         }
         if self.canvas == Some(CanvasMode::Real) {
             if let Some(noise) = config.get_mut("noise").and_then(|n| n.as_object_mut()) {
@@ -727,5 +753,26 @@ mod tests {
             let ov: MachineOverrides = serde_json::from_value(serde_json::json!({"netinfo": bad})).unwrap();
             assert!(ov.apply(&all[0], &all).is_err());
         }
+    }
+
+    #[test]
+    fn webrtc_udp_relay_switches_the_core_to_its_stock_webrtc_policy() {
+        let ov: MachineOverrides =
+            serde_json::from_value(serde_json::json!({"webrtc_udp": "relay"})).unwrap();
+        assert_eq!(serde_json::to_string(&ov).unwrap(), r#"{"webrtc_udp":"relay"}"#);
+        // Unset keeps the synthetic-candidate policy every profile has today.
+        let mut untouched =
+            serde_json::json!({"webrtc": {"ipHandlingPolicy": "disable_non_proxied_udp"}});
+        MachineOverrides::default().apply_config(&mut untouched);
+        assert_eq!(untouched["webrtc"]["ipHandlingPolicy"], "disable_non_proxied_udp");
+        let mut config = serde_json::json!({"webrtc": {
+            "ipHandlingPolicy": "disable_non_proxied_udp",
+            "publicIp": "203.0.113.7",
+            "hostName": "a.local"
+        }});
+        ov.apply_config(&mut config);
+        assert_eq!(config["webrtc"]["ipHandlingPolicy"], "default");
+        assert!(config["webrtc"].get("publicIp").is_none());
+        assert!(config["webrtc"].get("hostName").is_none());
     }
 }

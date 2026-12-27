@@ -3929,7 +3929,25 @@ impl Agent {
         let ui_locale = ctx.ui_locale.clone();
         let mut config = persona.derive_core_config(profile.fp_seed as u64, &ctx);
         profile.overrides.apply_config(&mut config);
-        add_webrtc_exit(&mut config, exit_ip.as_deref());
+        // A profile whose WebRTC policy is the stock "default" routes its
+        // WebRTC UDP through this launch's relay (patches 0200/0201): the core
+        // opens every P2P UDP socket over SOCKS5 UDP ASSOCIATE on the relay's
+        // loopback port, which carries it through the profile's proxy. The
+        // synthetic exit-address candidates (patch 0071) are only for profiles
+        // that keep UDP disabled.
+        let webrtc_relayed = config
+            .pointer("/webrtc/ipHandlingPolicy")
+            .and_then(|v| v.as_str())
+            == Some("default");
+        if webrtc_relayed {
+            if let Some(webrtc) = config.get_mut("webrtc").and_then(|w| w.as_object_mut()) {
+                webrtc.insert("udpRelayPort".into(), serde_json::json!(relay_port));
+                webrtc.remove("publicIp");
+                webrtc.remove("hostName");
+            }
+        } else {
+            add_webrtc_exit(&mut config, exit_ip.as_deref());
+        }
         // The window's name on the Windows taskbar (patch 0904). Not part of
         // the persona: it is what the operator calls the profile, and nothing
         // a page can read -- the window title is the browser's own.

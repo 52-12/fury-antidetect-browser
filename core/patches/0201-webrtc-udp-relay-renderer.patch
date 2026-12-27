@@ -1,0 +1,46 @@
+diff --git a/third_party/blink/renderer/modules/peerconnection/BUILD.gn b/third_party/blink/renderer/modules/peerconnection/BUILD.gn
+index 261d876422..1a96a0881c 100644
+--- a/third_party/blink/renderer/modules/peerconnection/BUILD.gn
++++ b/third_party/blink/renderer/modules/peerconnection/BUILD.gn
+@@ -180,6 +180,7 @@ blink_modules_sources("peerconnection") {
+   public_deps = [ "//third_party/webrtc_overrides:webrtc_component" ]
+   deps = [
+     "//build:chromecast_buildflags",
++    "//components/fury",
+     "//components/webrtc:net_address_utils",
+     "//components/webrtc:thread_wrapper",
+     "//crypto",
+diff --git a/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc b/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc
+index ba3d20ad79..65f88e8344 100644
+--- a/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc
++++ b/third_party/blink/renderer/modules/peerconnection/peer_connection_dependency_factory.cc
+@@ -37,6 +37,7 @@
+ #include "base/types/pass_key.h"
+ #include "base/unguessable_token.h"
+ #include "build/build_config.h"
++#include "components/fury/fury_config.h"
+ #include "components/webrtc/thread_wrapper.h"
+ #include "media/base/media_permission.h"
+ #include "media/media_buildflags.h"
+@@ -1125,6 +1126,21 @@ PeerConnectionDependencyFactory::CreatePortAllocator(
+     }
+   }
+ 
++  // Fury: a profile whose WebRTC UDP is relayed through its proxy
++  // (webrtc.udpRelayPort in the config) gathers through the network service's
++  // relayed P2P UDP sockets. It needs UDP and STUN enabled, but must not
++  // enumerate this machine's interfaces or emit a host candidate from them:
++  // the only addresses a page should learn are the ones the relay answers
++  // with (the proxy's exit for a srflx candidate, a TURN relay, or none).
++  if (const fury::FuryConfig* fury = fury::FuryConfig::Get()) {
++    if (fury->GetInt("webrtc.udpRelayPort").value_or(0) > 0) {
++      port_config.enable_multiple_routes = false;
++      port_config.enable_nonproxied_udp = true;
++      port_config.enable_default_local_candidate = false;
++      allow_mdns_obfuscation = true;
++    }
++  }
++
+   std::unique_ptr<webrtc::NetworkManager> network_manager;
+   if (port_config.enable_multiple_routes) {
+     network_manager = std::make_unique<FilteringNetworkManager>(

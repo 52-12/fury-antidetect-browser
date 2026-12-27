@@ -990,3 +990,16 @@
 # TCP socket, which dials through the HTTP proxy by name and the relay
 # resolves it inside the tunnel. mDNS names keep the real path.
 0911-webrtc-dns-through-proxy.patch
+
+
+# WebRTC UDP through the profile's relay.
+# Profiles whose core config carries webrtc.udpRelayPort route every WebRTC
+# UDP socket through the profile's relay (SOCKS5 UDP ASSOCIATE on the relay's
+# loopback port, carried through the profile's proxy). STUN/TURN server names
+# are resolved inside the tunnel via placeholder addresses instead of this
+# machine's resolver; datagrams never fall back to a direct socket.
+0200-webrtc-udp-through-relay.patch
+# Renderer side of the same mode: gather only through the relayed P2P UDP
+# sockets (no local interface enumeration, no host candidate), so a page sees
+# the proxy exit in srflx candidates and no local address.
+0201-webrtc-udp-relay-renderer.patch
