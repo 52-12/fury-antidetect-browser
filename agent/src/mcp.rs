@@ -198,12 +198,18 @@ const TOOLS: &[Tool] = &[
         name: "fury_click",
         description: "Click element N from the last fury_read_page, as a mouse click at its position. For something \
                       the read does not list, click a point instead: x and y are pixels of the picture \
-                      fury_screenshot returns (its width and height say the size).",
+                      fury_screenshot returns (its width and height say the size). button picks left (default), \
+                      right or middle; click_count 2 or 3 gives a double or triple click; modifiers holds keys \
+                      such as [\"shift\"] or [\"control\",\"alt\"] during the click.",
         schema: || json!({ "type": "object", "properties": {
             "profile": profile_arg(),
             "element": { "type": "integer", "description": "The number from fury_read_page" },
             "x": { "type": "number", "description": "Or a point: pixels from the left of the screenshot" },
             "y": { "type": "number", "description": "and pixels from its top" },
+            "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default left)" },
+            "click_count": { "type": "integer", "description": "1 (default), 2 for a double click, 3 for a triple click" },
+            "modifiers": { "type": "array", "items": { "type": "string", "enum": ["alt", "control", "meta", "shift"] },
+                           "description": "Modifier keys held during the click, e.g. [\"shift\"]" },
         }, "required": ["profile"] }),
     },
     Tool {
@@ -246,6 +252,59 @@ const TOOLS: &[Tool] = &[
         }, "required": ["profile"] }),
     },
     Tool {
+        name: "fury_hover",
+        description: "Move the pointer over element N from the last fury_read_page (it is scrolled into view first), \
+                      or over a point x,y of the screenshot, without clicking, so hover styles and tooltips open.",
+        schema: || json!({ "type": "object", "properties": {
+            "profile": profile_arg(),
+            "element": { "type": "integer", "description": "The number from fury_read_page" },
+            "x": { "type": "number", "description": "Or a point: pixels from the left of the screenshot" },
+            "y": { "type": "number", "description": "and pixels from its top" },
+        }, "required": ["profile"] }),
+    },
+    Tool {
+        name: "fury_wait",
+        description: "Wait until a condition holds on the open profile's current tab, checking every poll_ms \
+                      (default 250) until timeout_ms (default 15000, max 90000). Give any of: text (visible page \
+                      text contains it, any case), text_gone (no longer contains it), url (the address contains \
+                      it, or /regex/ between slashes), fn (a JavaScript expression evaluated in the page's own \
+                      isolated context that must be truthy), load_state (domcontentloaded, interactive or \
+                      complete). Returns ok, elapsed_ms, url, title, ready; on timeout ok is false with a short \
+                      excerpt of the visible text. No event domain is enabled.",
+        schema: || json!({ "type": "object", "properties": {
+            "profile": profile_arg(),
+            "text": { "type": "string", "description": "Wait until the visible text contains this (any case)" },
+            "text_gone": { "type": "string", "description": "Wait until the visible text no longer contains this" },
+            "url": { "type": "string", "description": "Wait until the address contains this, or matches /regex/" },
+            "fn": { "type": "string", "description": "JavaScript expression in an isolated context; truthy = done" },
+            "load_state": { "type": "string", "enum": ["domcontentloaded", "interactive", "complete"] },
+            "timeout_ms": { "type": "integer", "description": "Default 15000, max 90000" },
+            "poll_ms": { "type": "integer", "description": "Default 250" },
+        }, "required": ["profile"] }),
+    },
+    Tool {
+        name: "fury_history",
+        description: "Move through the tab's own history: action back, forward or reload. Returns the address and \
+                      title after the page has settled.",
+        schema: || json!({ "type": "object", "properties": {
+            "profile": profile_arg(),
+            "action": { "type": "string", "enum": ["back", "forward", "reload"] },
+        }, "required": ["profile", "action"] }),
+    },
+    Tool {
+        name: "fury_select",
+        description: "Choose an option in a native drop-down (a <select> listed by fury_read_page) by its value, \
+                      its visible label or its 0-based index, and fire the input/change events the page listens \
+                      for. Custom listbox-style drop-downs are not <select>: open them with a click and click the \
+                      option instead.",
+        schema: || json!({ "type": "object", "properties": {
+            "profile": profile_arg(),
+            "element": { "type": "integer", "description": "The number of the drop-down from fury_read_page" },
+            "by": { "type": "string", "enum": ["value", "label", "index"], "description": "What value means (default value)" },
+            "value": { "description": "The option's value, label or index", "type": ["string", "number"] },
+        }, "required": ["profile", "element", "value"] }),
+    },
+    Tool {
         name: "fury_upload",
         description: "Give files to a file input on the page, as choosing them in the system's file dialog would, \
                       with no dialog and no size limit. Open the page's upload dialog first; fury_read_page lists \
@@ -266,9 +325,13 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "fury_screenshot",
-        description: "A picture of what an open profile's tab shows now, at the page's own size: width and height \
-                      are the picture's, and a point in it is what fury_click and fury_scroll take as x and y.",
-        schema: || json!({ "type": "object", "properties": { "profile": profile_arg() }, "required": ["profile"] }),
+        description: "A picture of what an open profile's tab shows now: width and height are the picture's own \
+                      pixels (read from the image), and a point in it is what fury_click and fury_scroll take as \
+                      x and y. With full_page: true the whole document is captured, not only the visible part.",
+        schema: || json!({ "type": "object", "properties": {
+            "profile": profile_arg(),
+            "full_page": { "type": "boolean", "description": "Capture the whole scrollable page (default false: viewport only)" },
+        }, "required": ["profile"] }),
     },
     Tool {
         name: "fury_warm_up",
@@ -609,6 +672,15 @@ async fn call_tool(backend: &Backend, name: &str, args: &Value) -> anyhow::Resul
                 (Some(_), _, _) => anyhow::bail!("give an element number or x and y, not both"),
                 _ => anyhow::bail!("element, or x and y from fury_screenshot, is required"),
             }
+            if let Some(b) = s(args, "button") {
+                p["button"] = json!(b);
+            }
+            if let Some(n) = args.get("click_count").and_then(Value::as_u64) {
+                p["click_count"] = json!(n);
+            }
+            if let Some(m) = args.get("modifiers") {
+                p["modifiers"] = m.clone();
+            }
             Ok(text(&backend("page.click", p).await?))
         }
         "fury_type" => {
@@ -643,6 +715,61 @@ async fn call_tool(backend: &Backend, name: &str, args: &Value) -> anyhow::Resul
             }
             Ok(text(&backend("page.scroll", p).await?))
         }
+        "fury_hover" => {
+            let id = open_id(backend, args).await?;
+            let mut p = json!({ "id": id });
+            match (
+                args.get("element").and_then(Value::as_u64),
+                args.get("x").and_then(Value::as_f64),
+                args.get("y").and_then(Value::as_f64),
+            ) {
+                (Some(n), None, None) => p["element"] = json!(n),
+                (None, Some(x), Some(y)) => {
+                    p["x"] = json!(x);
+                    p["y"] = json!(y);
+                }
+                (Some(_), _, _) => anyhow::bail!("give an element number or x and y, not both"),
+                _ => anyhow::bail!("element, or x and y from fury_screenshot, is required"),
+            }
+            Ok(text(&backend("page.hover", p).await?))
+        }
+        "fury_wait" => {
+            let id = open_id(backend, args).await?;
+            let mut p = json!({ "id": id });
+            for key in ["text", "text_gone", "url", "fn", "load_state"] {
+                if let Some(v) = args.get(key).and_then(Value::as_str) {
+                    p[key] = json!(v);
+                }
+            }
+            for key in ["timeout_ms", "poll_ms"] {
+                if let Some(v) = args.get(key).and_then(Value::as_u64) {
+                    p[key] = json!(v);
+                }
+            }
+            Ok(text(&backend("page.wait", p).await?))
+        }
+        "fury_history" => {
+            let id = open_id(backend, args).await?;
+            let action = s(args, "action").ok_or_else(|| anyhow::anyhow!("action is required: back, forward or reload"))?;
+            Ok(text(&backend("page.history", json!({ "id": id, "action": action })).await?))
+        }
+        "fury_select" => {
+            let id = open_id(backend, args).await?;
+            let el = args
+                .get("element")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow::anyhow!("element: the number of the drop-down from fury_read_page is required"))?;
+            let value = args
+                .get("value")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| anyhow::anyhow!("value is required: the option's value, label or index"))?;
+            let mut p = json!({ "id": id, "element": el, "value": value });
+            if let Some(by) = s(args, "by") {
+                p["by"] = json!(by);
+            }
+            Ok(text(&backend("page.select", p).await?))
+        }
         "fury_upload" => {
             let id = open_id(backend, args).await?;
             let mut p = json!({ "id": id });
@@ -669,7 +796,8 @@ async fn call_tool(backend: &Backend, name: &str, args: &Value) -> anyhow::Resul
         }
         "fury_screenshot" => {
             let id = open_id(backend, args).await?;
-            let mut r = backend("page.screenshot", json!({ "id": id })).await?;
+            let full = args.get("full_page").and_then(Value::as_bool).unwrap_or(false);
+            let mut r = backend("page.screenshot", json!({ "id": id, "full_page": full })).await?;
             let image = r.as_object_mut().and_then(|o| o.remove("image")).unwrap_or(Value::Null);
             let mut content = text(&r);
             if let (Some(data), Some(mime)) = (image.get("data"), image.get("mime")) {

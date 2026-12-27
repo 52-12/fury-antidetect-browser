@@ -129,10 +129,32 @@ pub async fn dispatch(method: &str, ws: &str, params: &Value, background: bool) 
             let filter = params.get("filter").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty());
             page.read(max, within, dialog, filter).await
         }
-        "page.click" => match point(params)? {
-            Some((x, y)) => page.click_point(x, y).await,
-            None => page.click(element(params)?).await,
-        },
+        "page.click" => {
+            let button = button_name(params)?;
+            let count = click_count(params);
+            let modifiers = modifier_bits(params);
+            match point(params)? {
+                Some((x, y)) => page.click_point(x, y, button, count, modifiers).await,
+                None => page.click(element(params)?, button, count, modifiers).await,
+            }
+        }
+        "page.hover" => {
+            page.hover(
+                params.get("element").and_then(Value::as_u64).map(|n| n as usize),
+                point(params)?,
+            )
+            .await
+        }
+        "page.wait" => page.wait(params).await,
+        "page.history" => {
+            let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+            page.history(action).await
+        }
+        "page.select" => {
+            let value = params.get("value").cloned().unwrap_or(Value::Null);
+            let by = params.get("by").and_then(Value::as_str).unwrap_or("value");
+            page.select(element(params)?, by, &value).await
+        }
         "page.type" => {
             let text = params.get("text").and_then(Value::as_str).unwrap_or_default();
             let target = params.get("element").and_then(Value::as_u64).map(|n| n as usize);
@@ -167,11 +189,55 @@ pub async fn dispatch(method: &str, ws: &str, params: &Value, background: bool) 
                 None => page.upload(input, &files).await,
             }
         }
-        "page.screenshot" => page.screenshot().await,
+        "page.screenshot" => {
+            let full = params.get("full_page").and_then(Value::as_bool).unwrap_or(false);
+            page.screenshot(full).await
+        }
         other => anyhow::bail!("no page method {other:?}"),
     };
     page.detach().await;
     out
+}
+
+fn button_name(params: &Value) -> anyhow::Result<&'static str> {
+    match params.get("button").and_then(Value::as_str).unwrap_or("left") {
+        "left" => Ok("left"),
+        "right" => Ok("right"),
+        "middle" => Ok("middle"),
+        other => anyhow::bail!("button must be left, right or middle, not {other:?}"),
+    }
+}
+
+fn click_count(params: &Value) -> usize {
+    params.get("click_count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3) as usize
+}
+
+fn button_mask(button: &str) -> i64 {
+    match button {
+        "right" => 2,
+        "middle" => 4,
+        _ => 1,
+    }
+}
+
+/// Held modifier keys for a click, as CDP packs them: Alt 1, Ctrl 2, Meta 4, Shift 8.
+fn modifier_bits(params: &Value) -> i64 {
+    let list: Vec<&str> = match params.get("modifiers") {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+        Some(Value::String(s)) => s.split(',').map(str::trim).collect(),
+        _ => Vec::new(),
+    };
+    let mut bits = 0;
+    for m in list {
+        match m.to_ascii_lowercase().as_str() {
+            "alt" => bits |= 1,
+            "control" | "ctrl" => bits |= 2,
+            "meta" | "cmd" | "command" => bits |= 4,
+            "shift" => bits |= 8,
+            _ => {}
+        }
+    }
+    bits
 }
 
 fn element(params: &Value) -> anyhow::Result<usize> {
@@ -757,25 +823,53 @@ impl Page {
     }
 
     async fn click_at(&mut self, x: f64, y: f64) -> anyhow::Result<()> {
-        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))
+        self.click_at_ex(x, y, "left", 1, 0).await
+    }
+
+    /// A click with the button, count and held modifiers the caller asked for.
+    async fn click_at_ex(&mut self, x: f64, y: f64, button: &str, count: usize, modifiers: i64) -> anyhow::Result<()> {
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers }))
             .await?;
-        for kind in ["mousePressed", "mouseReleased"] {
-            self.call(
-                "Input.dispatchMouseEvent",
-                json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1 }),
-            )
-            .await?;
+        for i in 1..=count {
+            self.call("Input.dispatchMouseEvent", json!({
+                "type": "mousePressed", "x": x, "y": y, "button": button,
+                "buttons": button_mask(button), "clickCount": i, "modifiers": modifiers
+            })).await?;
+            self.call("Input.dispatchMouseEvent", json!({
+                "type": "mouseReleased", "x": x, "y": y, "button": button,
+                "buttons": 0, "clickCount": i, "modifiers": modifiers
+            })).await?;
         }
         Ok(())
     }
 
     /// A click at a point of the screenshot, for what no read lists: a
     /// control drawn on a canvas, a component with no role, a spot on a map.
-    async fn click_point(&mut self, x: f64, y: f64) -> anyhow::Result<Value> {
+    async fn click_point(&mut self, x: f64, y: f64, button: &str, count: usize, modifiers: i64) -> anyhow::Result<Value> {
         self.inside_page(x, y).await?;
-        self.click_at(x, y).await?;
+        self.click_at_ex(x, y, button, count, modifiers).await?;
         self.settle(Duration::from_secs(10)).await;
         Ok(self.where_am_i().await)
+    }
+
+    /// Moves the pointer over an element or a point and lets hover styles and
+    /// tooltips appear; no button is pressed.
+    async fn hover(&mut self, target: Option<usize>, at: Option<(f64, f64)>) -> anyhow::Result<Value> {
+        let (x, y) = match (target, at) {
+            (Some(n), _) => self.locate(n).await?,
+            (None, Some(p)) => {
+                self.inside_page(p.0, p.1).await?;
+                p
+            }
+            _ => anyhow::bail!("hover needs element (the number from read_page) or x and y"),
+        };
+        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut out = self.where_am_i().await;
+        out["x"] = json!(x);
+        out["y"] = json!(y);
+        Ok(out)
     }
 
     /// A point of the screenshot is on the page as it is now.
@@ -804,9 +898,9 @@ impl Page {
         Ok((w, h))
     }
 
-    async fn click(&mut self, n: usize) -> anyhow::Result<Value> {
+    async fn click(&mut self, n: usize, button: &str, count: usize, modifiers: i64) -> anyhow::Result<Value> {
         let (x, y) = self.locate(n).await?;
-        self.click_at(x, y).await?;
+        self.click_at_ex(x, y, button, count, modifiers).await?;
         // A click that navigates needs the new page to exist before the next
         // read; one that does not costs a short wait.
         self.settle(Duration::from_secs(10)).await;
@@ -1052,39 +1146,239 @@ impl Page {
     /// back 2000x1226 unclipped and 1000x613 with scale 0.5), and the clip is
     /// in document coordinates, so it starts where the page is scrolled to.
     /// A quarter of the pixels is also a quarter of what the model pays for.
-    async fn screenshot(&mut self) -> anyhow::Result<Value> {
+    async fn screenshot(&mut self, full_page: bool) -> anyhow::Result<Value> {
         // Bringing the tab forward first: a background tab paints nothing.
         // In a background start this switches the tab and nothing more: patch
         // 0305 keeps the window itself where it is (BrowserView::Activate).
         let _ = timed(&mut self.cdp, None, "Target.activateTarget", json!({ "targetId": self.target })).await;
         let (px, py, w, h) = self.viewport_at().await?;
-        // The device scale, from the browser: a one-pixel clip comes back as
-        // many pixels wide as the screen has per CSS pixel.
-        let probe = self
-            .call(
-                "Page.captureScreenshot",
-                json!({ "format": "png", "clip": { "x": px, "y": py, "width": 1, "height": 1, "scale": 1 } }),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.get("data").and_then(Value::as_str).and_then(png_width));
-        let scale = probe.map_or(1.0, |dpr| 1.0 / f64::from(dpr.max(1)));
-        let r = self
-            .call(
-                "Page.captureScreenshot",
-                json!({ "format": "jpeg", "quality": 70,
-                        "clip": { "x": px, "y": py, "width": w, "height": h, "scale": scale } }),
-            )
-            .await?;
+        let (r, css_w, css_h) = if full_page {
+            // Opt-in: the whole document from its top-left corner in CSS pixels.
+            let m = self.call("Page.getLayoutMetrics", json!({})).await?;
+            let cs = m.get("cssContentSize").or_else(|| m.get("contentSize"));
+            let cw = cs.and_then(|c| c.get("width")).and_then(Value::as_f64).unwrap_or(w).max(1.0);
+            let ch = cs.and_then(|c| c.get("height")).and_then(Value::as_f64).unwrap_or(h).max(1.0);
+            let r = self
+                .call(
+                    "Page.captureScreenshot",
+                    json!({ "format": "jpeg", "quality": 70, "captureBeyondViewport": true,
+                            "clip": { "x": 0.0, "y": 0.0, "width": cw, "height": ch, "scale": 1.0 } }),
+                )
+                .await?;
+            (r, cw, ch)
+        } else {
+            // The device scale, from the browser: a one-pixel clip comes back as
+            // many pixels wide as the screen has per CSS pixel.
+            let probe = self
+                .call(
+                    "Page.captureScreenshot",
+                    json!({ "format": "png", "clip": { "x": px, "y": py, "width": 1, "height": 1, "scale": 1 } }),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.get("data").and_then(Value::as_str).and_then(png_width));
+            let scale = probe.map_or(1.0, |dpr| 1.0 / f64::from(dpr.max(1)));
+            let r = self
+                .call(
+                    "Page.captureScreenshot",
+                    json!({ "format": "jpeg", "quality": 70,
+                            "clip": { "x": px, "y": py, "width": w, "height": h, "scale": scale } }),
+                )
+                .await?;
+            (r, w, h)
+        };
         let data = r
             .get("data")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("the browser returned no picture"))?;
         let mut out = self.where_am_i().await;
-        out["width"] = json!(w.round());
-        out["height"] = json!(h.round());
+        // The picture's own pixels, read from its header, so the numbers and
+        // the image always agree (the CSS size can differ by the device scale).
+        let (rw, rh) = image_dims(data).unwrap_or((css_w.round() as u32, css_h.round() as u32));
+        out["width"] = json!(rw);
+        out["height"] = json!(rh);
+        out["full_page"] = json!(full_page);
+        if full_page {
+            out["css_width"] = json!(css_w.round());
+            out["css_height"] = json!(css_h.round());
+        }
         out["image"] = json!({ "mime": "image/jpeg", "data": data });
         Ok(out)
+    }
+
+    /// Wait for something on the page, polling in the script context of our own
+    /// world; no event domain is switched on. Returns ok=false on timeout.
+    async fn wait(&mut self, params: &Value) -> anyhow::Result<Value> {
+        let text = params.get("text").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let text_gone = params.get("text_gone").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let url = params.get("url").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let func = params.get("fn").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+        let load_state = params.get("load_state").and_then(Value::as_str).filter(|s| !s.is_empty());
+        if text.is_none() && text_gone.is_none() && url.is_none() && func.is_none() && load_state.is_none() {
+            anyhow::bail!("give at least one of text, text_gone, url, fn or load_state to wait for");
+        }
+        let timeout_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(15000).clamp(100, 90000);
+        let poll_ms = params.get("poll_ms").and_then(Value::as_u64).unwrap_or(250).clamp(50, 5000);
+        let mut checks = String::new();
+        if let Some(t) = text {
+            checks.push_str(&format!(
+                "if (!lower.includes({})) r.ok = false;\n",
+                serde_json::to_string(&t.to_lowercase())?
+            ));
+        }
+        if let Some(t) = text_gone {
+            checks.push_str(&format!(
+                "if (lower.includes({})) r.ok = false;\n",
+                serde_json::to_string(&t.to_lowercase())?
+            ));
+        }
+        if let Some(u) = url {
+            if u.len() > 2 && u.starts_with('/') && u.ends_with('/') {
+                checks.push_str(&format!(
+                    "try {{ if (!(new RegExp({}, 'i')).test(location.href)) r.ok = false; }} catch (e) {{ r.ok = false; r.pattern_error = 'bad url pattern'; }}\n",
+                    serde_json::to_string(&u[1..u.len() - 1])?
+                ));
+            } else {
+                checks.push_str(&format!(
+                    "if (!location.href.includes({})) r.ok = false;\n",
+                    serde_json::to_string(u)?
+                ));
+            }
+        }
+        if let Some(ls) = load_state {
+            let cond = match ls {
+                "domcontentloaded" | "interactive" => "document.readyState !== 'loading'",
+                "complete" => "document.readyState === 'complete'",
+                other => anyhow::bail!("load_state must be domcontentloaded, interactive or complete, not {other:?}"),
+            };
+            checks.push_str(&format!("if (!({cond})) r.ok = false;\n"));
+        }
+        if let Some(f) = func {
+            checks.push_str(&format!(
+                "try {{ r.fn = !!({f}); if (!r.fn) r.ok = false; }} catch (e) {{ r.ok = false; r.fn_error = String(e); }}\n"
+            ));
+        }
+        let expr = format!(
+            r#"(() => {{
+  const text = (document.body ? document.body.innerText : '');
+  const lower = text.toLowerCase();
+  const r = {{ ok: true, url: location.href, title: document.title, ready: document.readyState, excerpt: text.slice(-600) }};
+  {checks}  return r;
+}})()"#
+        );
+        let t0 = std::time::Instant::now();
+        let mut last = Value::Null;
+        loop {
+            if let Ok(v) = self.eval(&expr).await {
+                last = v;
+                if last.get("ok").and_then(Value::as_bool) == Some(true) {
+                    break;
+                }
+            }
+            if t0.elapsed().as_millis() as u64 >= timeout_ms {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        }
+        let ok = last.get("ok").and_then(Value::as_bool) == Some(true);
+        let mut out = json!({
+            "ok": ok,
+            "timeout": !ok,
+            "elapsed_ms": t0.elapsed().as_millis() as u64,
+            "url": last.get("url").cloned().unwrap_or(Value::Null),
+            "title": last.get("title").cloned().unwrap_or(Value::Null),
+            "ready": last.get("ready").cloned().unwrap_or(Value::Null),
+        });
+        if !ok {
+            for k in ["excerpt", "fn_error", "pattern_error"] {
+                if let Some(v) = last.get(k) {
+                    out[k] = v.clone();
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Back, forward or reload, through the browser's own history list.
+    async fn history(&mut self, action: &str) -> anyhow::Result<Value> {
+        match action {
+            "back" | "forward" => {
+                let h = self.call("Page.getNavigationHistory", json!({})).await?;
+                let idx = h.get("currentIndex").and_then(Value::as_i64).unwrap_or(0);
+                let entries = h.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+                let want = if action == "back" { idx - 1 } else { idx + 1 };
+                if want < 0 || want as usize >= entries.len() {
+                    anyhow::bail!("there is no page to go {action} to");
+                }
+                let entry_id = entries[want as usize]
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow::anyhow!("the history entry has no id"))?;
+                self.call("Page.navigateToHistoryEntry", json!({ "entryId": entry_id })).await?;
+                self.settle(Duration::from_secs(10)).await;
+                Ok(self.where_am_i().await)
+            }
+            "reload" => {
+                self.call("Page.reload", json!({})).await?;
+                self.settle(Duration::from_secs(10)).await;
+                Ok(self.where_am_i().await)
+            }
+            other => anyhow::bail!("history action must be back, forward or reload, not {other:?}"),
+        }
+    }
+
+    /// Choose an option in a native drop-down (select) by value, visible label
+    /// or index, and let the page hear about it.
+    async fn select(&mut self, n: usize, by: &str, value: &Value) -> anyhow::Result<Value> {
+        let by = match by {
+            "value" | "label" | "index" => by,
+            other => anyhow::bail!("by must be value, label or index, not {other:?}"),
+        };
+        let val_json = if by == "index" {
+            let k = value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .ok_or_else(|| anyhow::anyhow!("index must be a number"))?;
+            json!(k).to_string()
+        } else {
+            let s = match value {
+                Value::String(s) => s.clone(),
+                Value::Number(num) => num.to_string(),
+                _ => anyhow::bail!("value is required: the option's {by}"),
+            };
+            serde_json::to_string(&s)?
+        };
+        let by_json = serde_json::to_string(by)?;
+        let script = format!(
+            r#"(() => {{
+  const e = {ELEMENTS}[{n}];
+  if (!e) return {{ ok: false, error: "there is no element {n} on the page now; read_page again" }};
+  if (e.tagName !== 'SELECT') return {{ ok: false, error: "element {n} is a <" + e.tagName.toLowerCase() + ">, not a drop-down (select)" }};
+  const opts = Array.from(e.options);
+  const by = {by_json};
+  const val = {val_json};
+  let k = -1;
+  if (by === 'index') k = Number(val);
+  else if (by === 'value') k = opts.findIndex(o => o.value === val);
+  else {{
+    k = opts.findIndex(o => (o.label || o.textContent || '').trim() === val);
+    if (k < 0) {{ const lv = String(val).trim().toLowerCase(); k = opts.findIndex(o => (o.label || o.textContent || '').trim().toLowerCase() === lv); }}
+  }}
+  if (k < 0 || k >= opts.length) return {{ ok: false, error: "no option matches " + by + " " + JSON.stringify(val), options: opts.length }};
+  e.selectedIndex = k;
+  e.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  e.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  return {{ ok: true, index: e.selectedIndex, value: e.value, label: (e.options[k].label || e.options[k].textContent || '').trim(), options: opts.length, set_by: 'js' }};
+}})()"#
+        );
+        let v = self.eval(&script).await?;
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            anyhow::bail!(
+                "{}",
+                v.get("error").and_then(Value::as_str).unwrap_or("could not choose that option")
+            );
+        }
+        Ok(v)
     }
 
     /// A script's result as a handle rather than a value: an element, for a
@@ -1115,6 +1409,43 @@ fn png_width(b64: &str) -> Option<u32> {
     Some(u32::from_be_bytes(head.get(16..20)?.try_into().ok()?))
 }
 
+/// Pixel width and height of a base64 JPEG or PNG, read from its header.
+fn image_dims(b64: &str) -> Option<(u32, u32)> {
+    use base64::Engine;
+    let take = (b64.len().min(16384) / 4) * 4;
+    let b = base64::engine::general_purpose::STANDARD.decode(b64.get(..take)?).ok()?;
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") && b.get(12..16) == Some(b"IHDR") {
+        let w = u32::from_be_bytes(b.get(16..20)?.try_into().ok()?);
+        let h = u32::from_be_bytes(b.get(20..24)?.try_into().ok()?);
+        return Some((w, h));
+    }
+    if b.starts_with(&[0xFF, 0xD8]) {
+        let mut i = 2usize;
+        while i + 9 < b.len() {
+            if b[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = b[i + 1];
+            if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                i += 2;
+                continue;
+            }
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+            if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                let h = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
+                let w = u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32;
+                return Some((w, h));
+            }
+            i += 2 + len.max(2);
+        }
+    }
+    None
+}
+
 /// A CDP call that gives up rather than hangs; see warm.rs for the call that
 /// taught this.
 async fn timed(cdp: &mut Cdp, session: Option<&str>, method: &str, params: Value) -> anyhow::Result<Value> {
@@ -1126,7 +1457,10 @@ async fn timed(cdp: &mut Cdp, session: Option<&str>, method: &str, params: Value
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed_upload, normalise, pick_tab, png_width, point, Chord};
+    use super::{
+        allowed_upload, button_mask, button_name, click_count, image_dims, modifier_bits, normalise, pick_tab,
+        png_width, point, Chord,
+    };
     use serde_json::json;
 
     #[test]
@@ -1215,6 +1549,32 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(png);
         assert_eq!(png_width(&b64), Some(2));
         assert_eq!(png_width("bm90IGEgcG5nIGF0IGFsbCwgbm90IGF0IGFsbA=="), None);
+    }
+
+    #[test]
+    fn a_jpeg_says_how_wide_and_tall_it_is() {
+        // Minimal JPEG header: SOI, APP0 (length 16), DQT, SOF0 100 wide by 300 tall, EOI.
+        let mut jpg: Vec<u8> = vec![0xFF, 0xD8];
+        jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]);
+        jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x00, 0x00]);
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0x2C, 0x00, 0x64, 0x01, 0x01, 0x11, 0x00]);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        assert_eq!(image_dims(&b64), Some((100, 300)));
+        assert_eq!(image_dims("bm90IGFuIGltYWdl"), None);
+    }
+
+    #[test]
+    fn click_options_map_to_mouse_bits() {
+        assert_eq!(modifier_bits(&json!({ "modifiers": ["shift", "ctrl"] })), 10);
+        assert_eq!(modifier_bits(&json!({ "modifiers": "Alt,Meta" })), 5);
+        assert_eq!(modifier_bits(&json!({})), 0);
+        assert_eq!(button_name(&json!({})).unwrap(), "left");
+        assert_eq!(button_name(&json!({ "button": "right" })).unwrap(), "right");
+        assert!(button_name(&json!({ "button": "side" })).is_err());
+        assert_eq!(click_count(&json!({ "click_count": 9 })), 3);
+        assert_eq!(button_mask("middle"), 4);
     }
 
     /// The bounds of an upload, on a scratch tree laid out like a home folder.
