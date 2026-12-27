@@ -185,13 +185,13 @@ const TOOLS: &[Tool] = &[
                       selected, expanded, value). Use the numbers with fury_click, fury_type and fury_scroll. \
                       File inputs come in a list of their own, file_inputs, for fury_upload. To read less, pass \
                       dialog (only inside the open dialog), within (only inside element N) or filter (only \
-                      elements whose label contains this text); the numbers stay the same either way.",
+                      elements whose label, nearby text or address contains this text); the numbers stay the same either way.",
         schema: || json!({ "type": "object", "properties": {
             "profile": profile_arg(),
             "max_chars": { "type": "integer", "description": "Text to return, default 8000, at most 100000" },
             "dialog": { "type": "boolean", "description": "Only the text and elements inside the open dialog (the one on top)" },
             "within": { "type": "integer", "description": "Only the text and elements inside element N" },
-            "filter": { "type": "string", "description": "Only elements whose label, or the text beside a nameless control (`near`), contains this text (any case)" },
+            "filter": { "type": "string", "description": "Only elements whose label, the text beside a nameless control (`near`), or the address (href) contains this text (any case)" },
         }, "required": ["profile"] }),
     },
     Tool {

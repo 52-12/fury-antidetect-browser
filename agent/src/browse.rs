@@ -685,7 +685,7 @@ impl Page {
     return '';
   }};
   const words = e => {{ const l = label(e); return l ? [l, ''] : [l, near(e)]; }};
-  const picked = els.map((e, i) => [e, i, words(e)]).filter(([e]) => !scope || inside(e, scope)).filter(([, , w]) => !filter || (w[0] + ' ' + w[1]).toLowerCase().includes(filter));
+  const picked = els.map((e, i) => [e, i, words(e)]).filter(([e]) => !scope || inside(e, scope)).filter(([e, , w]) => !filter || (w[0] + ' ' + w[1] + ' ' + (e.href || '')).toLowerCase().includes(filter));
   const files = {FILE_INPUTS};
   const out = {{
     url: location.href,
@@ -719,7 +719,7 @@ impl Page {
   }};
   // An empty list on its own reads as "the page has none"; say what was asked
   // of which element, so a wrong number is seen as one.
-  if (!picked.length && (scope || filter)) out.note = 'no element' + (filter ? ' whose label or nearby text contains "' + filter + '"' : '') + (scope ? ' inside ' + ({dialog} ? 'the dialog' : 'element ' + within) + ' (' + scope.tagName.toLowerCase() + (label(scope) ? ' "' + label(scope) + '"' : '') + ')' : '') + '; read_page with neither gives the numbers';
+  if (!picked.length && (scope || filter)) out.note = 'no element' + (filter ? ' whose label, nearby text or address contains "' + filter + '"' : '') + (scope ? ' inside ' + ({dialog} ? 'the dialog' : 'element ' + within) + ' (' + scope.tagName.toLowerCase() + (label(scope) ? ' "' + label(scope) + '"' : '') + ')' : '') + '; read_page with neither gives the numbers';
   if (files.length) out.file_inputs = files.map((e, i) => {{
     const o = {{ input: i, label: (e.getAttribute('aria-label') || (e.labels && e.labels[0] && e.labels[0].innerText) || e.getAttribute('name') || e.id || (e.getRootNode().host ? e.getRootNode().host.tagName.toLowerCase() : '')).trim().slice(0, 100) }};
     if (e.accept) o.accept = e.accept;
