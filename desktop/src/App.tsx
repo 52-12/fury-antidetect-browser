@@ -25,6 +25,7 @@ import { Users } from "./components/Users";
 import { ServerSetup } from "./components/ServerSetup";
 import { Enrol } from "./components/Enrol";
 import { Signup } from "./components/Signup";
+import { backupProblem } from "./components/Backups";
 import { Settings } from "./components/Settings";
 import { Sidebar, type View } from "./components/Sidebar";
 import { ShareDialog } from "./components/ShareDialog";
@@ -37,6 +38,7 @@ import { exitSharing } from "./consistency";
 import { countryPrefix } from "./flag";
 import { isSuggested, setStage as saveStage } from "./status";
 import { Select } from "./components/Select";
+import { ServerClosing } from "./components/ServerClosing";
 import { OUR_SERVERS, versionNewer } from "./defaults";
 import { proxyActionKey, type ProxyAction } from "./proxyAction";
 
@@ -45,6 +47,7 @@ import { proxyActionKey, type ProxyAction } from "./proxyAction";
  *  taskbar icon, canvas fixes and "about 150 MB" (13.10.2026). A build with
  *  no line of its own gets a plain one; the size is shown by the download. */
 const CORE_WHAT: Record<string, Key> = {
+  "0.11.0": "app.coreWhat0110",
   "0.8.4": "app.coreWhat084",
   "0.9.0": "app.coreWhat090",
   "0.8.3": "app.coreWhat083",
@@ -174,6 +177,8 @@ export function App() {
   // A launch refused for having no proxy: the bar then offers the way out
   // instead of describing where it is ("нашёл) неочевидно)))", 17.11.2026).
   const [noProxyFor, setNoProxyFor] = useState<Profile | null>(null);
+  // The profile whose launch was refused because its cookie key is gone.
+  const [lostCookiesFor, setLostCookiesFor] = useState<Profile | null>(null);
   const [query, setQuery] = useState("");
   const [tag, setTag] = useState("");
   // The stage filter (5.5): "" is every stage, "\u0000none" is no stage.
@@ -309,7 +314,7 @@ export function App() {
   /** Which settings tab opens. "Connect a server" in Users means the team
    *  tab; it opened on General, one more click away from the only field that
    *  matters there, and a tester could not find where to sign in (14.10.2026). */
-  const [settingsTab, setSettingsTab] = useState<"general" | "team" | "about">("general");
+  const [settingsTab, setSettingsTab] = useState<"general" | "team" | "data" | "about">("general");
   // Applied at the root before anything renders, so the first paint is already
   // the right theme rather than a flash of the wrong one.
   useTheme();
@@ -480,6 +485,30 @@ export function App() {
     return () => clearInterval(timer);
   }, [refreshProfiles]);
 
+  // Backups that stopped are found out about the day one is needed, unless
+  // the window says so. Asked again when the settings close: that is where it
+  // gets fixed. A hidden sentence comes back only when it says something new.
+  const [backupTrouble, setBackupTrouble] = useState<string | null>(null);
+  const [backupSeen, setBackupSeen] = useState<string | null>(null);
+  const agentReady = shell?.agent_ready ?? false;
+  useEffect(() => {
+    if (!agentReady || settingsOpen) return;
+    const look = () =>
+      api.backupStatus().then(
+        (s) =>
+          setBackupTrouble(
+            !s.enabled ? null
+              : s.problem ? backupProblem(s, t)
+              : s.failed.length > 0 ? t("bk.failed", { n: s.failed.length })
+              : null,
+          ),
+        () => {},
+      );
+    void look();
+    const timer = setInterval(look, 60_000);
+    return () => clearInterval(timer);
+  }, [agentReady, settingsOpen, t]);
+
   if (fatal) {
     return (
       <div className="splash">
@@ -580,6 +609,7 @@ export function App() {
     setLaunching((prev) => new Set(prev).add(profile.id));
     setError(null);
     setNoProxyFor(null);
+    setLostCookiesFor(null);
     try {
       const res = await api.launch(profile.id, force, profile.origin);
       // Restrictions are the technical half of "an operator cannot take the
@@ -606,12 +636,34 @@ export function App() {
     } catch (e) {
       setError(say(e));
       if (e instanceof ApiError && e.code === "err.noProxy") setNoProxyFor(profile);
+      if (e instanceof ApiError && e.code === "err.cookieKeyLost") setLostCookiesFor(profile);
     } finally {
       setLaunching((prev) => {
         const next = new Set(prev);
         next.delete(profile.id);
         return next;
       });
+    }
+  };
+
+  // One vault key sealed them all, so what is true of this profile is true of
+  // every other on the list, and asking 400 times would be no safer than once.
+  const forgetLostCookies = async (profile: Profile) => {
+    try {
+      const { profiles: lost } = await api.lostCookies();
+      const go = await ask({
+        title: t("ck.lostTitle"),
+        detail: t("ck.lostBody", { n: lost.length }),
+        confirmLabel: t("ck.lostGo"),
+        danger: true,
+      });
+      if (go === null) return;
+      const { failed } = await api.forgetCookies();
+      const mine = failed.find((f) => f.id === profile.id);
+      if (mine) return setError(mine.reason);
+      await onLaunch(profile);
+    } catch (e) {
+      setError(say(e));
     }
   };
 
@@ -915,11 +967,13 @@ export function App() {
           });
   };
 
-  const importProject = async () => {
+  // `from`: the automatic backups' folder, where putting back is what is meant.
+  const importProject = async (from?: string) => {
           const path = await ask({
             title: t("ex.importTitle"),
             detail: t("ex.importDetail"),
             placeholder: t("ex.path"),
+            initial: from,
             confirmLabel: t("nav.import"),
           });
           if (!path) return;
@@ -929,7 +983,28 @@ export function App() {
             confirmLabel: t("nav.import"),
           });
           if (!pass) return;
+          const how = await ask({
+            title: t("ex.modeTitle"),
+            choices: [
+              { value: "new", label: t("ex.modeNew"), detail: t("ex.modeNewHint") },
+              { value: "replace", label: t("ex.modeReplace"), detail: t("ex.modeReplaceHint") },
+            ],
+            initial: from === undefined ? "new" : "replace",
+            confirmLabel: t("nav.import"),
+          });
+          if (!how) return;
           await transfer(async () => {
+            if (how === "replace") {
+              const r = await api.importOver(path, pass);
+              await load();
+              // Each list whole: these are the profiles to look at by hand.
+              if (r.failed.length > 0) setError(t("ex.replacedFailed", { names: r.failed.join("; ") }));
+              return [
+                t("ex.replaced", { r: r.replaced, a: r.added }),
+                r.open.length > 0 && t("ex.replacedOpen", { names: r.open.join(", ") }),
+                r.trashed.length > 0 && t("ex.replacedTrash", { names: r.trashed.join(", ") }),
+              ].filter(Boolean).join(" ");
+            }
             const r = await api.importProject(path, pass);
             await load();
             return r.projects > 1
@@ -940,6 +1015,9 @@ export function App() {
 
   // Read once per render rather than reached for in three places in the JSX.
   const dl = shell?.core_download ?? null;
+  const dlError = dl?.dead_proxy
+    ? t("app.coreProxyDead", { name: dl.dead_proxy.variable, address: dl.dead_proxy.address })
+    : dl?.error;
 
   return (
     <div className="app">
@@ -1284,7 +1362,7 @@ export function App() {
                         total: Math.round(dl.total / 1e6).toString(),
                       })
                     : t("app.coreStarting")
-                  : (dl?.error ??
+                  : (dlError ??
                     (shell.core_outdated ? t("app.coreOutdatedHow") : null) ??
                     shell.core_problem ??
                     t("app.noCoreHow"))}
@@ -1319,6 +1397,8 @@ export function App() {
             </button>
           </div>
         )}
+
+        <ServerClosing me={me} serverUrl={shell?.server_url} />
 
         {donate && <DonateBanner version={shell?.version} onClose={() => setDonate(false)} />}
 
@@ -1459,7 +1539,7 @@ export function App() {
                         total: Math.round(dl.total / 1e6).toString(),
                       })
                     : t("app.coreStarting")
-                  : (dl?.error ?? t("app.coreStaleHow", { what: t(coreWhat(shell.core_stale.need)) }))}
+                  : (dlError ?? t("app.coreStaleHow", { what: t(coreWhat(shell.core_stale.need)) }))}
               </div>
               {dl?.running && dl.total > 0 && (
                 <progress
@@ -1519,6 +1599,18 @@ export function App() {
           </div>
         )}
 
+        {backupTrouble && backupTrouble !== backupSeen && (
+          <div className="notice" role="status">
+            {backupTrouble}
+            <button className="primary" onClick={() => { setSettingsTab("data"); setSettingsOpen(true); }}>
+              {t("bk.openSettings")}
+            </button>
+            <button className="ghost" onClick={() => setBackupSeen(backupTrouble)}>
+              {t("app.dismiss")}
+            </button>
+          </div>
+        )}
+
         {error && (
           <div className="notice" role="status">
             {error}
@@ -1535,7 +1627,12 @@ export function App() {
                 {t("app.openProxySettings")}
               </button>
             )}
-            <button className="ghost" onClick={() => { setError(null); setNoProxyFor(null); }}>
+            {lostCookiesFor && (
+              <button className="primary" onClick={() => void forgetLostCookies(lostCookiesFor)}>
+                {t("ck.lostOpen")}
+              </button>
+            )}
+            <button className="ghost" onClick={() => { setError(null); setNoProxyFor(null); setLostCookiesFor(null); }}>
               {t("app.dismiss")}
             </button>
           </div>
@@ -2160,7 +2257,8 @@ export function App() {
             hasProject={active !== null}
             onExport={exportProject}
             onExportAll={exportAllProjects}
-            onImport={importProject}
+            onImport={() => void importProject()}
+            onRestore={(dir) => void importProject(dir)}
             onChanged={setShell}
             onEnrol={() => {
               setSettingsOpen(false);

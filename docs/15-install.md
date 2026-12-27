@@ -2,7 +2,7 @@
 
 > **There are releases; macOS ones are signed, Windows ones are not.** The
 > [Releases](https://github.com/furyteamtop/fury-antidetect-browser/releases)
-> page has had builds since 18.08.2026; the current one is 0.10.9 for Windows x64
+> page has had builds since 18.08.2026; the current one is 0.11.1 for Windows x64
 > and macOS on Apple Silicon. Each ships with
 > `SHA256SUMS` and a `REPORT.md` — the measurement the core passed before it was
 > published. Since 21.09.2026 the macOS application, core and disk image are
@@ -86,12 +86,11 @@ Ask it at any time what is installed:
 Open Fury from Applications. There is no account, no sign-up and no server: it
 starts working immediately, and everything stays on this machine.
 
-Team features — shared profiles, a shared proxy pool, per-project access — are
-in **Settings → Team server**, which is also where you create an account and
-where the instructions for running your own server are. The sign-up screen
-comes with the project's open server already filled in; a team with a server of
-its own replaces the address. That is a decision you can make
-later, or never.
+Team features — shared profiles, a shared proxy pool, per-project access — need
+a server of your own: [docs/13](13-self-hosting.md). Its address goes into
+**Settings → Team server**, in place of the one filled in there, which is our
+old server and takes no new teams. That is a decision you can make later, or
+never.
 
 ### Verifying what you downloaded
 

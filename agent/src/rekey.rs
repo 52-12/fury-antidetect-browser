@@ -62,6 +62,44 @@ pub fn jar(profile_dir: &Path) -> Option<PathBuf> {
         .find(|rel| profile_dir.join(rel).is_file())
 }
 
+/// Where cookies nothing here can read are kept, inside the profile, so that
+/// deleting the profile deletes them too. Not packed into bundles (bundle.rs).
+pub const LOCKED: &str = "Fury Locked Cookies";
+
+/// Put aside what the browser would delete: the jar under a key that is gone,
+/// and a copy of the saved passwords under the same one. `sealed` is the key as
+/// the database held it, kept beside them: if the vault key ever comes back,
+/// the three together are the cookies again.
+///
+/// Moved, never deleted, and the jar last: a failure before it leaves the
+/// profile as it was.
+pub fn set_aside_locked(profile_dir: &Path, sealed: &str) -> std::io::Result<PathBuf> {
+    let aside = profile_dir.join(LOCKED).join(uuid::Uuid::now_v7().to_string());
+    std::fs::create_dir_all(&aside)?;
+    std::fs::write(aside.join("key.txt"), sealed)?;
+    let logins = profile_dir.join("Default/Login Data");
+    if logins.is_file() {
+        std::fs::copy(&logins, aside.join("Login Data"))?;
+    }
+    for rel in JARS {
+        let from = profile_dir.join(rel);
+        if !from.is_file() {
+            continue;
+        }
+        let name = rel.replace('/', "-");
+        let journal = profile_dir.join(format!("{rel}-journal"));
+        if journal.is_file() {
+            std::fs::rename(&journal, aside.join(format!("{name}-journal")))?;
+        }
+        std::fs::rename(&from, aside.join(&name))?;
+    }
+    let marker = profile_dir.join(KEY_MARKER);
+    if marker.is_file() {
+        std::fs::rename(&marker, aside.join(KEY_MARKER))?;
+    }
+    Ok(aside)
+}
+
 /// How many cookies a jar holds, and how many of them only this machine can
 /// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +130,29 @@ pub async fn census(jar: &Path) -> anyhow::Result<Census> {
     let census = Census { rows: row.try_get("rows")?, machine_bound: row.try_get("bound")? };
     db.close().await?;
     Ok(census)
+}
+
+/// Whether a jar has cookies that have not run out but the browser read none
+/// of them: the key they are under is gone (a reset Windows password takes it
+/// along). The browser says nothing about it and drops the rows.
+async fn unreadable(jar: &Path, read: usize) -> bool {
+    if read > 0 {
+        return false;
+    }
+    let Ok(mut db) = SqliteConnectOptions::new().filename(jar).read_only(true).connect().await else {
+        return false;
+    };
+    // Chromium counts microseconds from 1601; 0 is a session cookie.
+    let living: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cookies WHERE length(encrypted_value) > 0 \
+         AND (expires_utc = 0 OR expires_utc / 1000000 - 11644473600 > CAST(strftime('%s','now') AS INTEGER))",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap_or(0);
+    use sqlx::Connection;
+    let _ = db.close().await;
+    living > 0
 }
 
 /// What the browser needs in order to start at all.
@@ -132,6 +193,8 @@ pub struct Rekeyed {
     pub read: usize,
     /// Of those, the ones it refused to take back. Named in the log.
     pub refused: usize,
+    /// The jar had cookies and none could be read. See `unreadable`.
+    pub lost: bool,
 }
 
 /// The browser, for as long as the exchange lasts.
@@ -265,7 +328,9 @@ pub async fn rekey(profile_dir: &Path, core: &Core<'_>, key: [u8; 32]) -> anyhow
     let (read, kept) = exchange?;
     closed?;
 
-    finish(scratch, copy, key, before, read, &kept).await.map(Some)
+    let lost = unreadable(&profile_dir.join(&rel), read).await;
+    let done = finish(scratch, copy, key, before, read, &kept).await?;
+    Ok(Some(Rekeyed { lost, ..done }))
 }
 
 /// Check what came out, and hand it over with the key's fingerprint beside it.
@@ -311,7 +376,7 @@ async fn finish(
         rows_after = after.rows,
         "moved the cookie jar onto the profile's key"
     );
-    Ok(Rekeyed { _scratch: scratch, jar: copy, marker, read, refused })
+    Ok(Rekeyed { _scratch: scratch, jar: copy, marker, read, refused, lost: false })
 }
 
 /// Set cookies read out of one jar into the browser at `ws`, after clearing

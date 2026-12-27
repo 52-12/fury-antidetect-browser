@@ -2973,6 +2973,14 @@ pub async fn vault_status(retry: bool) -> R<serde_json::Value> {
     Ok(crate::agent::call(method, serde_json::json!({})).await?)
 }
 
+/// Local profiles whose cookies are under a key this computer lost, and putting
+/// those cookies aside so the profiles open again.
+#[tauri::command]
+pub async fn lost_cookies(forget: bool) -> R<serde_json::Value> {
+    let method = if forget { "profiles.forgetCookies" } else { "profiles.lostCookies" };
+    Ok(crate::agent::call(method, serde_json::json!({})).await?)
+}
+
 /// Save a proxy.
 ///
 /// In team mode the credentials are sealed here, before anything leaves this
@@ -3397,10 +3405,10 @@ pub async fn export_dir() -> R<serde_json::Value> {
 }
 
 #[tauri::command]
-pub async fn import_project(path: String, passphrase: String) -> R<serde_json::Value> {
+pub async fn import_project(path: String, passphrase: String, replace: Option<bool>) -> R<serde_json::Value> {
     Ok(crate::agent::call(
         "projects.import",
-        serde_json::json!({ "path": path, "passphrase": passphrase }),
+        serde_json::json!({ "path": path, "passphrase": passphrase, "replace": replace.unwrap_or(false) }),
     )
     .await?)
 }
@@ -3856,6 +3864,35 @@ pub async fn local_api_set(enabled: bool, port: Option<u16>) -> R<serde_json::Va
     Ok(crate::agent::call("api.set", serde_json::json!({ "enabled": enabled, "port": port })).await?)
 }
 
+/// Automatic backups (agent/src/backup.rs): how they are set and going.
+#[tauri::command]
+pub async fn backup_status() -> R<serde_json::Value> {
+    Ok(crate::agent::call("backup.status", serde_json::json!({})).await?)
+}
+
+/// `passphrase` only when it is a new one; the saved one is never handed back.
+#[tauri::command]
+pub async fn backup_set(
+    enabled: bool,
+    hours: u32,
+    keep: u32,
+    dir: String,
+    passphrase: Option<String>,
+) -> R<serde_json::Value> {
+    Ok(crate::agent::call(
+        "backup.set",
+        serde_json::json!({
+            "enabled": enabled, "hours": hours, "keep": keep, "dir": dir, "passphrase": passphrase,
+        }),
+    )
+    .await?)
+}
+
+#[tauri::command]
+pub async fn backup_run() -> R<serde_json::Value> {
+    Ok(crate::agent::call("backup.run", serde_json::json!({})).await?)
+}
+
 /// Mihomo nodes from a subscription address or pasted text (a Clash config,
 /// a base64 list, share links). Nothing is saved: the dialog saves the ones
 /// picked through `save_proxy`, the same way for this machine and a team.
@@ -4252,14 +4289,22 @@ pub async fn delete_blocklist(name: String) -> R<serde_json::Value> {
 /// the server, which never exposes it, and changing it there is its own
 /// decision with its own audit line — not built yet.
 #[tauri::command]
-pub async fn reseed_profile(state: State<'_, AppState>, id: String, origin: Option<String>) -> R<serde_json::Value> {
+pub async fn reseed_profile(
+    state: State<'_, AppState>,
+    id: String,
+    origin: Option<String>,
+    clear_site_data: Option<bool>,
+) -> R<serde_json::Value> {
     if origin.as_deref() == Some("team") || (origin.is_none() && mode_of(&state) != "local") {
         return Err(ApiErr::coded(
             "err.reseedTeam",
             "A team profile's fingerprint is kept on the server and cannot be changed from here yet.",
         ));
     }
-    Ok(crate::agent::call("profiles.reseed", serde_json::json!({ "id": id })).await?)
+    Ok(crate::agent::call(
+        "profiles.reseed",
+        serde_json::json!({ "id": id, "clear_site_data": clear_site_data.unwrap_or(false) }),
+    ).await?)
 }
 
 // ---- capturing this machine as a persona ----------------------------------

@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type DomainList, type KeptPersona, type LocalApiStatus, type Shell } from "../api";
 import { RecoveryKey } from "./RecoveryKey";
+import { Backups } from "./Backups";
 import { SecondFactor } from "./SecondFactor";
 import { languageNames, languages, useI18n, type Language } from "../i18n";
 import { type Theme, themes, useTheme } from "../theme";
@@ -36,6 +37,7 @@ export function Settings({
   onExport,
   onExportAll,
   onImport,
+  onRestore,
   onChanged,
   onEnrol,
   onSignup,
@@ -47,6 +49,8 @@ export function Settings({
   onExport: () => void;
   onExportAll: () => void;
   onImport: () => void;
+  /** Bring back what the automatic backups in this folder hold. */
+  onRestore: (dir: string) => void;
   onChanged: (s: Shell) => void;
   /** Someone handed an invitation has no account to sign in with yet, and the
    *  code already carries the server address — so this is a way past the
@@ -303,6 +307,13 @@ export function Settings({
                   {!hasProject && <p className="hint">{t("nav.exportPick")}</p>}
                 </div>
               )}
+
+              <Backups
+                onRestore={(dir) => {
+                  onClose();
+                  onRestore(dir);
+                }}
+              />
 
               <DomainLists />
 
