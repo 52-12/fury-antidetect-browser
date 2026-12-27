@@ -4134,6 +4134,17 @@ impl Agent {
                 .map(|e| std::path::PathBuf::from(e.path))
                 .collect();
 
+        // A browser left over from an earlier agent still holds this profile
+        // directory while its relay — and with it the internet — is gone. The
+        // launch below would hand its arguments to that window and exit at
+        // once, so the profile would open with no network and no page tools.
+        // The running map was checked above, so anything still using the
+        // directory now is such a leftover.
+        let leftovers = launcher::close_leftovers(&dir);
+        if leftovers > 0 {
+            tracing::warn!(profile = %profile.name, closed = leftovers, "closed a browser left over from an earlier run");
+        }
+
         let child = launcher::spawn(&launcher::LaunchSpec {
             dock_name: Some((&profile.id, &profile.name)),
             core_binary: &core,

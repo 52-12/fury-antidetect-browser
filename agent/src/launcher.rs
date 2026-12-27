@@ -562,6 +562,169 @@ fn carrier_switches(config: &Carrier, oscrypt: Option<&Carrier>) -> Vec<String> 
     out
 }
 
+
+/// Closes browsers still holding `user_data_dir` from an earlier run whose agent is gone.
+///
+/// A browser outlives an agent that was killed or crashed, and with the agent
+/// go its relay and its page tools: the leftover window has no internet, and
+/// still holds the profile's singleton lock. A launch started now hands its
+/// arguments to that window and exits at once, so it looks like the browser
+/// closed itself and the new window has no network either. The caller has
+/// already checked the running map, so anything still using the directory at
+/// this point is such a leftover. Asked to close first — a profile that can
+/// still flush its cookies should — then killed. Returns how many were closed.
+pub fn close_leftovers(user_data_dir: &Path) -> usize {
+    let pids = pids_with_profile_open(user_data_dir);
+    if pids.is_empty() {
+        return 0;
+    }
+    for pid in &pids {
+        ask_pid_to_close(*pid);
+    }
+    if wait_until_gone(user_data_dir, std::time::Duration::from_millis(2000)) {
+        return pids.len();
+    }
+    let rest = pids_with_profile_open(user_data_dir);
+    for pid in &rest {
+        kill_pid(*pid);
+    }
+    let _ = wait_until_gone(user_data_dir, std::time::Duration::from_millis(1000));
+    pids.len()
+}
+
+fn wait_until_gone(user_data_dir: &Path, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if pids_with_profile_open(user_data_dir).is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Whether a browser command line carries this exact profile directory.
+///
+/// The flag is written as `--user-data-dir=<dir>`, or quoted by Windows when
+/// the path has a space, so the value ends at a quote or whitespace.
+fn has_profile_dir(cmdline: &str, dir: &str) -> bool {
+    const FLAG: &str = "--user-data-dir=";
+    let Some(i) = cmdline.find(FLAG) else { return false };
+    let rest = &cmdline[i + FLAG.len()..];
+    let value: String = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.chars().take_while(|c| *c != '"').collect(),
+        None => rest.chars().take_while(|c| !c.is_whitespace()).collect(),
+    };
+    let value = value.trim_end_matches(['\\', '/']);
+    let wanted = dir.trim_end_matches(['\\', '/']);
+    if cfg!(windows) {
+        value.eq_ignore_ascii_case(wanted)
+    } else {
+        value == wanted
+    }
+}
+
+#[cfg(windows)]
+fn hidden_command(program: &str, args: &[&str]) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Process ids whose command line opens `dir` as a Chromium profile.
+#[cfg(windows)]
+fn pids_with_profile_open(dir: &Path) -> Vec<u32> {
+    let script = "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }";
+    let Ok(out) = hidden_command("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script]).output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let wanted = dir.to_string_lossy();
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let Some((pid, cmdline)) = line.split_once('\t') else { continue };
+        if !has_profile_dir(cmdline, &wanted) {
+            continue;
+        }
+        if let Ok(pid) = pid.trim().parse::<u32>() {
+            if pid != std::process::id() {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+#[cfg(windows)]
+fn ask_pid_to_close(pid: u32) {
+    // taskkill without /F is WM_CLOSE, the same request clicking the close box sends.
+    let _ = hidden_command("taskkill", &["/PID", &pid.to_string()]).output();
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    let _ = hidden_command("taskkill", &["/F", "/PID", &pid.to_string()]).output();
+}
+
+/// Process ids whose command line opens `dir` as a Chromium profile.
+#[cfg(target_os = "linux")]
+fn pids_with_profile_open(dir: &Path) -> Vec<u32> {
+    let wanted = dir.to_string_lossy();
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return pids };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else { continue };
+        let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if has_profile_dir(&cmdline, &wanted) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Process ids whose command line opens `dir` as a Chromium profile.
+#[cfg(target_os = "macos")]
+fn pids_with_profile_open(dir: &Path) -> Vec<u32> {
+    let wanted = dir.to_string_lossy();
+    let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,command="]).output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some((pid, cmdline)) = line.split_once(' ') else { continue };
+        if !has_profile_dir(cmdline, &wanted) {
+            continue;
+        }
+        if let Ok(pid) = pid.trim().parse::<u32>() {
+            if pid != std::process::id() {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+#[cfg(unix)]
+fn ask_pid_to_close(pid: u32) {
+    // SIGHUP is Chromium's normal shutdown on Unix (see fury_platform::process).
+    let _ = std::process::Command::new("kill").args(["-HUP", &pid.to_string()]).status();
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -883,5 +1046,18 @@ mod tests {
         // the forgotten seed the check exists for.
         cfg["noise"].as_object_mut().unwrap().remove("canvas");
         assert!(fury_shared::fingerprint::check_core_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn a_profile_dir_is_recognised_in_its_own_command_line_only() {
+        let dir = "/home/x/.fury/profiles/abc";
+        assert!(super::has_profile_dir("chrome --user-data-dir=/home/x/.fury/profiles/abc --x", dir));
+        assert!(super::has_profile_dir("chrome --user-data-dir=/home/x/.fury/profiles/abc/", dir));
+        assert!(!super::has_profile_dir("chrome --user-data-dir=/home/x/.fury/profiles/abcdef --x", dir));
+        assert!(!super::has_profile_dir("chrome --user-data-dir=/home/x/.fury/profiles/abc-old --x", dir));
+        assert!(!super::has_profile_dir("chrome", dir));
+        // Windows quotes a directory that contains a space.
+        let spaced = "/tmp/My Profiles/abc";
+        assert!(super::has_profile_dir("chrome --user-data-dir=\"/tmp/My Profiles/abc\" --x", spaced));
     }
 }
